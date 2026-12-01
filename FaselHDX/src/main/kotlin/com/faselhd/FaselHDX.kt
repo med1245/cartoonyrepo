@@ -10,7 +10,7 @@ import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 
 class FaselHDX : MainAPI() {
-    override var mainUrl = "https://web31018x.faselhdx.bid"
+    override var mainUrl = "https://www.faselhd.cc"
     override var name = "FaselHD"
     override val usesWebView = true
     override val hasMainPage = true
@@ -60,30 +60,45 @@ class FaselHDX : MainAPI() {
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val url = if (page == 1) request.data else "${request.data.trimEnd('/')}/page/$page"
         val doc = cfGet(url)
-        val list = doc.select("div.postDiv").mapNotNull { it.toSearchResult() }
+        // Listing/category pages use div.postDiv; the home page uses div.blockMovie.
+        val list = doc.select("div.postDiv, div.blockMovie").mapNotNull { it.toSearchResult() }
         return newHomePageResponse(request.name, list)
     }
 
     private fun Element.toSearchResult(): SearchResponse? {
-        val href = selectFirst("a")?.attr("href")?.trim() ?: return null
-        val title = selectFirst(".h1, .h4, div.h1, div.h4, div.postInner div.h1")
-            ?.text()?.trim() ?: return null
+        val href = selectFirst("a")?.attr("href")?.trim()?.takeIf { it.isNotEmpty() }
+            ?: return null
+        val title = selectFirst("div.h1, div.h5, .h1, .h5")?.text()?.trim()
+            ?.takeIf { it.isNotEmpty() } ?: return null
         val img = selectFirst("div.imgdiv-class img") ?: selectFirst("img")
-        var posterUrl = img?.attr("data-src")?.ifEmpty { img.attr("src") }
+        var posterUrl = img?.attr("data-src")?.trim().orEmpty().ifEmpty { img?.attr("src") }
         if (!posterUrl.isNullOrEmpty() && posterUrl.startsWith("//"))
             posterUrl = "https:$posterUrl"
         val quality = selectFirst("span.quality")?.text()
         return newMovieSearchResponse(title, href, TvType.Movie) {
-            this.posterUrl = posterUrl
-            this.quality   = getQualityFromString(quality)
+            if (!posterUrl.isNullOrEmpty()) this.posterUrl = posterUrl
+            this.quality = getQualityFromString(quality)
         }
     }
 
     // ──────────────────────────────────────────────────────────────────────────
-    // Search
+    // Search – live search via WordPress admin-ajax (the /?s= route is 403)
     // ──────────────────────────────────────────────────────────────────────────
     override suspend fun search(query: String): List<SearchResponse> {
-        val doc = cfGet("$mainUrl/?s=$query")
+        val ajaxUrl = "$mainUrl/wp-admin/admin-ajax.php"
+        val doc = try {
+            app.post(
+                ajaxUrl,
+                data = mapOf("action" to "dtc_live", "trsearch" to query),
+                referer = mainUrl,
+                headers = mapOf(
+                    "User-Agent" to USER_AGENT,
+                    "X-Requested-With" to "XMLHttpRequest"
+                )
+            ).document
+        } catch (_: Exception) {
+            return emptyList()
+        }
         return doc.select("div.postDiv").mapNotNull { it.toSearchResult() }
     }
 
@@ -92,13 +107,17 @@ class FaselHDX : MainAPI() {
     // ──────────────────────────────────────────────────────────────────────────
     override suspend fun load(url: String): LoadResponse? {
         val doc = cfGet(url)
-        val title = doc.selectFirst(".singleInfo .title, div.title")?.ownText()?.trim()
-            ?: doc.selectFirst("title")?.text()?.replace(" - فاصل إعلاني", "")?.trim() ?: ""
-        val poster = doc.selectFirst("div.posterImg img")?.attr("src")
+        val title = doc.selectFirst(".singleInfo .title, .singleInfo h1, div.title")
+            ?.ownText()?.trim()?.takeIf { it.isNotEmpty() }
+            ?: doc.selectFirst("title")?.text()
+                ?.replace(" - فاصل إعلاني FaselHD", "")
+                ?.replace(" - فاصل إعلاني", "")
+                ?.trim() ?: ""
+        val poster = doc.selectFirst("div.posterImg img")?.attr("src")?.trim()
         val desc   = doc.selectFirst("div.singleDesc p")?.text()
-        val infoRows = doc.select("div#singleList .col-xl-6, div#singleList div[class*=col-]")
+        val infoRows = doc.select("div#singleList div[class*=col-]")
         val year = infoRows.find { it.text().contains("سنة الإنتاج") }
-            ?.text()?.substringAfter(":")?.trim()?.toIntOrNull()
+            ?.text()?.let { Regex("""\d{4}""").find(it)?.value?.toIntOrNull() }
         val duration = infoRows.find { it.text().contains("مدة") }
             ?.text()?.substringAfter(":")?.trim()?.filter(Char::isDigit)?.toIntOrNull()
         val episodes = doc.select("div#epAll a").mapNotNull { el ->
@@ -125,6 +144,9 @@ class FaselHDX : MainAPI() {
 
     // ──────────────────────────────────────────────────────────────────────────
     // Load Links
+    // The player (video_player?player_token=…) builds its jwplayer HLS playlist
+    // from heavily obfuscated JS, so the only reliable way to get the master
+    // .m3u8 is to let the page run inside a WebView and intercept the request.
     // ──────────────────────────────────────────────────────────────────────────
     override suspend fun loadLinks(
         data: String,
@@ -134,103 +156,93 @@ class FaselHDX : MainAPI() {
     ): Boolean {
         val doc = cfGet(data)
 
-        // ── Stage 1: Download link (fastest, no WebView) ────────────────────
-        val downloadHref = doc.select(".downloadLinks a").attr("href")
-        if (downloadHref.isNotBlank()) {
-            try {
-                val playerDoc = app.post(downloadHref, referer = mainUrl, timeout = 120).document
-                val dlLink    = playerDoc.select("div.dl-link a").attr("href")
-                if (dlLink.isNotBlank()) {
-                    callback.invoke(
-                        newExtractorLink(name, "$name Direct", dlLink, ExtractorLinkType.VIDEO) {
-                            this.referer = mainUrl; this.quality = Qualities.Unknown.value
-                        }
-                    )
-                    return true
-                }
-            } catch (_: Exception) {}
-        }
-
-        // ── Find player iframe ───────────────────────────────────────────────
-        val iframeSrc = doc.select(
-            "iframe[name=\"player_iframe\"], iframe[src*=\"video_player\"]"
-        ).attr("src").ifEmpty {
-            val onclick = doc.selectFirst("ul.tabs-ul li[onclick], li.active[onclick]")
-                ?.attr("onclick")
-            Regex("""'([^']+)'""").find(onclick ?: "")
-                ?.groupValues?.get(1)?.let { fixUrl(it) } ?: ""
-        }
-        if (iframeSrc.isBlank()) return false
-
-        // ── Stage 2: loadExtractor (handles known video hosts) ───────────────
-        try { loadExtractor(iframeSrc, data, subtitleCallback, callback) } catch (_: Exception) {}
-
-        // ── Stage 3: HTTP + cfKiller → scan JS for m3u8/mp4 ─────────────────
-        try {
-            val playerText = app.get(
-                iframeSrc, referer = data, interceptor = cfKiller,
-                headers = mapOf("User-Agent" to USER_AGENT)
-            ).text
-            val cleaned = playerText.replace(Regex("""['"]\s*\+\s*['"]"""), "")
-            val m3u8 = Regex("""https?://[^\s"'\\]+\.m3u8[^\s"'\\]*""").find(cleaned)?.value
-            if (!m3u8.isNullOrBlank()) {
-                M3u8Helper.generateM3u8(name, m3u8, referer = mainUrl).forEach(callback)
-                return true
+        // Collect every server (player) URL: the iframe plus each server tab.
+        val playerUrls = LinkedHashSet<String>()
+        doc.select("iframe[name=player_iframe], iframe[src*=video_player], iframe[data-src*=video_player]")
+            .forEach { f ->
+                val u = f.attr("data-src").ifBlank { f.attr("src") }.trim()
+                if (u.startsWith("http")) playerUrls.add(u)
             }
-            val mp4 = Regex("""https?://[^\s"'\\]+\.mp4[^\s"'\\]*""").find(cleaned)?.value
-            if (!mp4.isNullOrBlank()) {
-                callback.invoke(
-                    newExtractorLink(name, "$name MP4", mp4, ExtractorLinkType.VIDEO) {
-                        this.referer = iframeSrc; this.quality = Qualities.Unknown.value
-                    }
-                )
-                return true
-            }
-        } catch (_: Exception) {}
+        doc.select("ul.tabs-ul li[onclick], li[onclick*=video_player]").forEach { li ->
+            Regex("""(https?://[^'"]*video_player\?player_token=[^'"]+)""")
+                .find(li.attr("onclick"))
+                ?.groupValues?.get(1)?.trim()
+                ?.let { playerUrls.add(it) }
+        }
+        if (playerUrls.isEmpty()) return false
 
-        // ── Stage 4: WebView with CF cookies pre-injected into CookieManager ─
-        // Pre-warming cfKiller on the iframe URL stores the CF clearance cookie.
-        // We then inject it into Android's shared WebView CookieManager so that
-        // the WebViewResolver's internal WebView is already authenticated and
-        // won't hit a Cloudflare challenge page.
+        var anyFound = false
+        for (playerUrl in playerUrls) {
+            if (resolveWithWebView(playerUrl, data, callback)) anyFound = true
+        }
+        return anyFound
+    }
+
+    private suspend fun resolveWithWebView(
+        playerUrl: String,
+        referer: String,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
         return try {
-            // 1. Let cfKiller solve Cloudflare for the player URL via HTTP
+            // Pre-warm Cloudflare and inject the solved clearance cookie into the
+            // WebView's cookie store so the internal WebView is already authorised.
             try {
-                app.get(iframeSrc, referer = data, interceptor = cfKiller,
-                    headers = mapOf("User-Agent" to USER_AGENT, "Referer" to data))
+                app.get(
+                    playerUrl, referer = referer, interceptor = cfKiller,
+                    headers = mapOf("User-Agent" to USER_AGENT)
+                )
+            } catch (_: Exception) {}
+            try {
+                val cookieHeader = cfKiller.getCookieHeaders(playerUrl)["Cookie"] ?: ""
+                if (cookieHeader.isNotBlank()) {
+                    val cm = CookieManager.getInstance()
+                    cm.setAcceptCookie(true)
+                    cookieHeader.split(";").forEach { kv ->
+                        val part = kv.trim()
+                        if (part.isNotEmpty()) cm.setCookie(playerUrl, part)
+                    }
+                    cm.flush()
+                }
             } catch (_: Exception) {}
 
-            // 2. Inject the solved CF cookies into the WebView's cookie store
-            val cookieHeader = cfKiller.getCookieHeaders(iframeSrc)["Cookie"] ?: ""
-            if (cookieHeader.isNotBlank()) {
-                val cm = CookieManager.getInstance()
-                cm.setAcceptCookie(true)
-                cookieHeader.split(";").forEach { kv ->
-                    val part = kv.trim()
-                    if (part.isNotEmpty()) cm.setCookie(iframeSrc, part)
-                }
-                cm.flush()
-            }
-
-            // 3. Run WebViewResolver – the WebView now has CF clearance cookies
             val resolver = WebViewResolver(
-                interceptUrl = Regex("""\.m3u8"""),
+                interceptUrl = Regex("""\.m3u8|\.mp4"""),
                 script = """
                     (function() {
-                        ['.play-button','.btn-play','.vjs-big-play-button','.jw-icon-display']
-                            .forEach(function(s){var e=document.querySelector(s);if(e)e.click();});
+                        try {
+                            ['.jw-icon-display','.play-button','.btn-play','.vjs-big-play-button','.pd-play']
+                                .forEach(function(s){var e=document.querySelector(s);if(e){try{e.click();}catch(_){}}});
+                            var v=document.querySelector('video');if(v){try{v.play();}catch(_){}}
+                        } catch(_) {}
                     })();
                 """.trimIndent()
             )
             val videoUrl = resolver.resolveUsingWebView(
-                requestCreator("GET", iframeSrc,
-                    headers = mapOf("User-Agent" to USER_AGENT, "Referer" to data))
+                requestCreator(
+                    "GET", playerUrl,
+                    headers = mapOf("User-Agent" to USER_AGENT, "Referer" to referer)
+                )
             ).first?.url?.toString()
 
-            if (!videoUrl.isNullOrBlank() && videoUrl.contains(".m3u8")) {
-                M3u8Helper.generateM3u8(name, videoUrl, referer = mainUrl).forEach(callback)
-                true
-            } else false
-        } catch (_: Exception) { false }
+            when {
+                videoUrl.isNullOrBlank() -> false
+                videoUrl.contains(".m3u8", ignoreCase = true) -> {
+                    M3u8Helper.generateM3u8(name, videoUrl, referer = mainUrl).forEach(callback)
+                    true
+                }
+                videoUrl.contains(".mp4", ignoreCase = true) -> {
+                    callback.invoke(
+                        newExtractorLink(name, "$name MP4", videoUrl, ExtractorLinkType.VIDEO) {
+                            this.referer = mainUrl
+                            this.quality = Qualities.Unknown.value
+                        }
+                    )
+                    true
+                }
+                else -> false
+            }
+        } catch (_: Exception) {
+            false
+        }
     }
 }

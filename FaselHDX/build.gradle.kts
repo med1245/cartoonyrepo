@@ -1,7 +1,7 @@
-version = 22
+version = 23
 
 cloudstream {
-    description = "Arabic movies, series, anime and dramas from FaselHD (faselhdx.bid)"
+    description = "Arabic movies, series, anime and dramas from FaselHD (faselhd.cc)"
     authors = listOf("Mehdi Marsaman")
 
     language = "ar"
@@ -10,5 +10,5 @@ cloudstream {
 
     tvTypes = listOf("TvSeries", "Movie", "Anime", "AsianDrama")
 
-    iconUrl = "https://www.google.com/s2/favicons?domain=faselhdx.bid&sz=%size%"
+    iconUrl = "https://www.google.com/s2/favicons?domain=faselhd.cc&sz=%size%"
 }
