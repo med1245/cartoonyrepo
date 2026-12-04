@@ -12,7 +12,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 class FaselHDX : MainAPI() {
     override var mainUrl = "https://www.faselhd.cc"
-    override var name = "FaselHD"
+    override var name = "FaselHDX"
     override val usesWebView = true
     override val hasMainPage = true
     override var lang = "ar"
