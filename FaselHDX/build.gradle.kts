@@ -1,7 +1,7 @@
-version = 28
+version = 29
 
 cloudstream {
-    description = "Arabic movies, series, anime and dramas from FaselHD (faselhd.online)"
+    description = "Arabic movies, series, anime and dramas from FaselHD (faselhd.cc)"
     authors = listOf("Mehdi Marsaman")
 
     language = "ar"
