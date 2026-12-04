@@ -1,16 +1,20 @@
 package com.faselhd
 
-import android.webkit.CookieManager
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.network.CloudflareKiller
 import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
 import com.lagradost.nicehttp.requestCreator
-import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
-import java.util.concurrent.atomic.AtomicBoolean
 
 class FaselHDX : MainAPI() {
     override var mainUrl = "https://www.faselhd.cc"
@@ -23,51 +27,45 @@ class FaselHDX : MainAPI() {
         TvType.Movie, TvType.TvSeries, TvType.Anime, TvType.AsianDrama
     )
 
-    // Cloudstream will give up on a section after this many ms instead of
-    // waiting forever if the Cloudflare WebView solve hangs.
-    override val getMainPageTimeoutMs: Long? = 30_000L
-    override val searchTimeoutMs: Long? = 25_000L
-    override val loadTimeoutMs: Long? = 25_000L
+    // The app kills the whole home page after 30 s; allow room for one
+    // Cloudflare solve plus the section requests.
+    override val getMainPageTimeoutMs: Long? = 40_000L
+    override val searchTimeoutMs: Long? = 30_000L
+    override val loadTimeoutMs: Long? = 30_000L
+    override val loadLinksTimeoutMs: Long? = 60_000L
 
+    /*
+     * faselhd.cc serves its landing page (/), but every listing page
+     * (/most_recent, /series, /movies, search AJAX, …) is behind a Cloudflare
+     * "Just a moment..." managed challenge.
+     *
+     * CloudflareKiller solves that challenge in a hidden WebView, but the solve
+     * is *blocking* (runBlocking) and CloudStream asks all home sections in
+     * parallel. The old code therefore started up to 10 WebView solves at once,
+     * they queued on top of each other and the app timed out after 30 s.
+     *
+     * Here exactly ONE solve runs per session (guarded by a Mutex), its
+     * cf_clearance cookie + WebView user-agent are reused for every plain HTTP
+     * request, and the cookie is refreshed when it expires. A failed session is
+     * cached for a short while so a locked-out device shows "no items" quickly
+     * instead of hanging the whole home page.
+     */
     private val cfKiller = CloudflareKiller()
+    private val cfLock = Mutex()
+    private val cfScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    // Cloudflare warm-up: solve the JS challenge exactly once and reuse the
-    // clearance cookie for every subsequent request. All main-page sections
-    // wait on a single CompletableDeferred so only ONE WebView-based solve
-    // runs instead of 10 in parallel (which caused 30–60s hangs).
-    private val cfWarming = AtomicBoolean(false)
-    private val cfWarmed = CompletableDeferred<Boolean>()
-
-    private suspend fun ensureCloudflareWarm(): Boolean {
-        if (cfWarmed.isCompleted) return cfWarmed.await()
-        if (cfWarming.compareAndSet(false, true)) {
-            // We are the first to arrive — perform the single warm-up solve.
-            val ok = try {
-                withTimeoutOrNull(CF_WARM_TIMEOUT_MS) {
-                    app.get(
-                        mainUrl,
-                        interceptor = cfKiller,
-                        headers = mapOf("User-Agent" to USER_AGENT)
-                    )
-                    true
-                } ?: false
-            } catch (_: Throwable) {
-                false
-            }
-            cfWarmed.complete(ok)
-            return ok
-        }
-        // Another coroutine is warming — wait for its result (with timeout).
-        return try {
-            withTimeoutOrNull(CF_WARM_TIMEOUT_MS) { cfWarmed.await() } ?: false
-        } catch (_: Throwable) {
-            false
-        }
-    }
+    @Volatile private var cfJob: Deferred<Unit>? = null
+    @Volatile private var cfCookie: String? = null
+    @Volatile private var cfUserAgent: String = USER_AGENT
+    @Volatile private var cfSolved = false
+    @Volatile private var cfSolvedAt = 0L
 
     companion object {
-        private const val CF_WARM_TIMEOUT_MS = 20_000L
-        private const val REQUEST_TIMEOUT_MS = 25_000L
+        private const val CF_TTL_MS = 20 * 60 * 1000L          // reuse a good clearance cookie
+        private const val CF_FAIL_TTL_MS = 90 * 1000L           // do not loop on a failed solve
+        private const val CF_SOLVE_WAIT_MS = 20_000L            // max wait for the single solve
+        private const val REQUEST_TIMEOUT_MS = 15_000L          // every plain HTTP request
+        private const val PLAYER_VIEW_TIMEOUT_MS = 20_000L
         private const val USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
             "(KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36"
@@ -87,25 +85,106 @@ class FaselHDX : MainAPI() {
     )
 
     // ──────────────────────────────────────────────────────────────────────────
-    // Cloudflare-aware HTTP GET — returns null on timeout/error so callers can
-    // fail gracefully instead of hanging the whole home page.
+    // Cloudflare clearance: solve once, reuse everywhere
     // ──────────────────────────────────────────────────────────────────────────
-    private suspend fun cfGet(url: String, referer: String? = null): Document? {
-        ensureCloudflareWarm()
-        val h = mapOf("User-Agent" to USER_AGENT)
-        return try {
-            withTimeoutOrNull(REQUEST_TIMEOUT_MS) {
-                val doc = app.get(url, referer = referer, interceptor = cfKiller, headers = h).document
-                if (isCloudflareChallenge(doc)) {
-                    // Interceptor missed it (rare); one explicit retry.
-                    app.get(url, referer = referer, interceptor = cfKiller, headers = h).document
+
+    private fun cfIsFresh(): Boolean =
+        cfSolved && !cfCookie.isNullOrBlank() &&
+                System.currentTimeMillis() - cfSolvedAt < CF_TTL_MS
+
+    private fun cfRecentlyFailed(): Boolean =
+        !cfSolved && cfSolvedAt > 0L &&
+                System.currentTimeMillis() - cfSolvedAt < CF_FAIL_TTL_MS
+
+    /**
+     * Waits (up to [CF_SOLVE_WAIT_MS]) for the single background Cloudflare
+     * solve. The solve itself runs in its own scope because CloudflareKiller
+     * blocks the thread it is called on, and it allows the WebView up to 60 s;
+     * waiting for it inline is what used to freeze the whole home page.
+     * Returns true when a usable cf_clearance cookie is available.
+     */
+    private suspend fun ensureCf(): Boolean {
+        if (cfIsFresh()) return true
+        if (cfRecentlyFailed()) return false
+
+        val job = try {
+            cfLock.withLock {
+                val running = cfJob
+                if (running != null && running.isActive) {
+                    running
                 } else {
-                    doc
+                    cfScope.async {
+                        val (cookie, userAgent) = solveWithWebView()
+                        cfUserAgent = userAgent
+                        cfCookie = cookie
+                        cfSolved = !cookie.isNullOrBlank()
+                        cfSolvedAt = System.currentTimeMillis()
+                    }.also { cfJob = it }
                 }
             }
         } catch (_: Throwable) {
-            null
+            return false
         }
+
+        return try {
+            withTimeoutOrNull(CF_SOLVE_WAIT_MS) { job.await() } != null && cfIsFresh()
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /**
+     * Runs CloudflareKiller exactly once. It opens a WebView, lets the JS
+     * challenge pass, and stores the clearance cookie in its own map; we copy
+     * the resulting cookie/user-agent so all later requests are plain, fast
+     * HTTP requests that never touch a WebView.
+     *
+     * A listing page is used on purpose: the landing page is not challenged,
+     * so warming it would leave us without any cookie.
+     */
+    private suspend fun solveWithWebView(): Pair<String?, String> {
+        return try {
+            app.get(
+                "$mainUrl/most_recent",
+                interceptor = cfKiller,
+                headers = mapOf("User-Agent" to USER_AGENT)
+            )
+            val headers = cfKiller.getCookieHeaders(mainUrl)
+            val cookie = headers["Cookie"]
+            val userAgent = headers["User-Agent"]
+                ?: WebViewResolver.webViewUserAgent
+                ?: USER_AGENT
+            if (!cookie.isNullOrBlank() && cookie.contains("cf_clearance")) {
+                cookie to userAgent
+            } else {
+                null to userAgent
+            }
+        } catch (_: Throwable) {
+            null to USER_AGENT
+        }
+    }
+
+    private fun cfHeaders(url: String, extra: Map<String, String> = emptyMap()): Map<String, String> {
+        val headers = HashMap<String, String>(extra)
+        headers["User-Agent"] = cfUserAgent.ifBlank { USER_AGENT }
+        headers.putIfAbsent("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+        headers.putIfAbsent("Accept-Language", "ar,en-US;q=0.9,en;q=0.8")
+        // cf_clearance is scoped to faselhd.cc; never leak it to player hosts.
+        if (url.contains("faselhd.cc", ignoreCase = true)) {
+            cfCookie?.takeIf { it.isNotBlank() }?.let { headers["Cookie"] = it }
+        }
+        return headers
+    }
+
+    private suspend fun cfGet(url: String, referer: String? = null): Document? {
+        if (!cfIsFresh()) ensureCf()
+        return try {
+            withTimeoutOrNull(REQUEST_TIMEOUT_MS) {
+                app.get(url, referer = referer, headers = cfHeaders(url)).document
+            }
+        } catch (_: Throwable) {
+            null
+        }?.takeUnless { isCloudflareChallenge(it) }
     }
 
     private fun isCloudflareChallenge(doc: Document): Boolean {
@@ -147,7 +226,7 @@ class FaselHDX : MainAPI() {
     // Search – live search via WordPress admin-ajax (the /?s= route is 403)
     // ──────────────────────────────────────────────────────────────────────────
     override suspend fun search(query: String): List<SearchResponse> {
-        ensureCloudflareWarm()
+        if (!cfIsFresh()) ensureCf()
         val ajaxUrl = "$mainUrl/wp-admin/admin-ajax.php"
         val doc = try {
             withTimeoutOrNull(REQUEST_TIMEOUT_MS) {
@@ -155,16 +234,13 @@ class FaselHDX : MainAPI() {
                     ajaxUrl,
                     data = mapOf("action" to "dtc_live", "trsearch" to query),
                     referer = mainUrl,
-                    interceptor = cfKiller,
-                    headers = mapOf(
-                        "User-Agent" to USER_AGENT,
-                        "X-Requested-With" to "XMLHttpRequest"
-                    )
+                    headers = cfHeaders(ajaxUrl, mapOf("X-Requested-With" to "XMLHttpRequest"))
                 ).document
             }
         } catch (_: Throwable) {
             null
         } ?: return emptyList()
+        if (isCloudflareChallenge(doc)) return emptyList()
         return doc.select("div.postDiv").mapNotNull { it.toSearchResult() }
     }
 
@@ -244,35 +320,43 @@ class FaselHDX : MainAPI() {
         return anyFound
     }
 
+    /**
+     * The player host can have its own Cloudflare protection, so only touch
+     * CloudflareKiller when a cheap probe actually hits a challenge. This keeps
+     * the old behaviour without a second blocking WebView on every title.
+     */
+    private suspend fun warmPlayerHost(playerUrl: String, referer: String) {
+        val probe = try {
+            withTimeoutOrNull(REQUEST_TIMEOUT_MS) {
+                app.get(playerUrl, referer = referer, headers = cfHeaders(playerUrl)).document
+            }
+        } catch (_: Throwable) {
+            null
+        }
+        if (probe == null || !isCloudflareChallenge(probe)) return
+        try {
+            app.get(
+                playerUrl, referer = referer, interceptor = cfKiller,
+                headers = mapOf("User-Agent" to USER_AGENT)
+            )
+        } catch (_: Throwable) {
+        }
+    }
+
     private suspend fun resolveWithWebView(
         playerUrl: String,
         referer: String,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         return try {
-            // Pre-warm Cloudflare and inject the solved clearance cookie into the
-            // WebView's cookie store so the internal WebView is already authorised.
-            try {
-                app.get(
-                    playerUrl, referer = referer, interceptor = cfKiller,
-                    headers = mapOf("User-Agent" to USER_AGENT)
-                )
-            } catch (_: Exception) {}
-            try {
-                val cookieHeader = cfKiller.getCookieHeaders(playerUrl)["Cookie"] ?: ""
-                if (cookieHeader.isNotBlank()) {
-                    val cm = CookieManager.getInstance()
-                    cm.setAcceptCookie(true)
-                    cookieHeader.split(";").forEach { kv ->
-                        val part = kv.trim()
-                        if (part.isNotEmpty()) cm.setCookie(playerUrl, part)
-                    }
-                    cm.flush()
-                }
-            } catch (_: Exception) {}
+            warmPlayerHost(playerUrl, referer)
 
             val resolver = WebViewResolver(
                 interceptUrl = Regex("""\.m3u8|\.mp4"""),
+                userAgent = null,
+                // OkHttp breaks Cloudflare's cookie handling inside the WebView.
+                useOkhttp = false,
+                timeout = PLAYER_VIEW_TIMEOUT_MS,
                 script = """
                     (function() {
                         try {
