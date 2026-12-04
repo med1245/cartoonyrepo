@@ -5,6 +5,7 @@ import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
 import com.lagradost.nicehttp.requestCreator
+import okhttp3.Request
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
@@ -28,11 +29,11 @@ class FaselHDX : MainAPI() {
         TvType.Movie, TvType.TvSeries, TvType.Anime, TvType.AsianDrama
     )
 
-    // The app kills the whole home page after 30 s; allow room for one
-    // Cloudflare solve plus the section requests.
-    override val getMainPageTimeoutMs: Long? = 90_000L
-    override val searchTimeoutMs: Long? = 60_000L
-    override val loadTimeoutMs: Long? = 45_000L
+    // The app kills the whole home page after 30 s; allow room for a
+    // Cloudflare solve (plus one fallback attempt) and section requests.
+    override val getMainPageTimeoutMs: Long? = 150_000L
+    override val searchTimeoutMs: Long? = 120_000L
+    override val loadTimeoutMs: Long? = 60_000L
     override val loadLinksTimeoutMs: Long? = 60_000L
 
     /*
@@ -43,17 +44,19 @@ class FaselHDX : MainAPI() {
      * The challenge is solved in a hidden WebView, but only ONE solve runs per
      * session (guarded by a Mutex): CloudStream asks all home sections in
      * parallel, and starting one WebView per section is what made the home page
-     * hang. The resulting cf_clearance cookie is read straight from the WebView
-     * cookie jar, reused for every plain HTTP request, and picked up again after
-     * an app restart (the jar is persistent), so only the very first load of a
-     * device needs to wait for a WebView.
+     * hang. The resulting cf_clearance cookie is taken from the WebView's own
+     * requests (falling back to its cookie jar), reused for every plain HTTP
+     * request, and kept for the next app start, so only the very first load of
+     * a device needs to wait for a WebView.
      *
      * Slow devices (Android TV boxes) take a while to run the challenge and to
      * sync the cookie jar, so the solve gets a generous budget, the cookie is
      * polled for a few seconds, and a challenged request is retried once after
-     * the solve instead of failing immediately. A failed solve is cached for a
-     * short while so a locked-out device shows "no items" quickly instead of
-     * hanging the whole home page.
+     * the solve instead of failing immediately. If the default WebView user
+     * agent is not accepted (old or restricted Android TV WebView), the solve
+     * is attempted once more with a desktop user agent. A failed solve is
+     * cached for a short while so a locked-out device shows "no items" quickly
+     * instead of hanging the whole home page.
      */
     private val cfLock = Mutex()
     private val cfScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -67,10 +70,10 @@ class FaselHDX : MainAPI() {
     companion object {
         private const val CF_TTL_MS = 20 * 60 * 1000L          // reuse a good clearance cookie
         private const val CF_FAIL_TTL_MS = 60 * 1000L           // do not loop on a failed solve
-        private const val CF_SOLVE_TIMEOUT_MS = 45_000L         // WebView budget for one challenge
-        private const val CF_SOLVE_WAIT_MS = 55_000L            // max wait for the single solve
-        private const val CF_SOLVE_POLL_MS = 6_000L             // wait for the cookie jar to sync
-        private const val REQUEST_TIMEOUT_MS = 25_000L          // every plain HTTP request
+        private const val CF_SOLVE_TIMEOUT_MS = 25_000L         // WebView budget for one challenge
+        private const val CF_SOLVE_WAIT_MS = 65_000L            // max wait for both attempts
+        private const val CF_SOLVE_POLL_MS = 5_000L              // wait for the cookie to arrive
+        private const val REQUEST_TIMEOUT_MS = 20_000L          // every plain HTTP request
         private const val PLAYER_VIEW_TIMEOUT_MS = 20_000L
         private const val USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
@@ -160,13 +163,27 @@ class FaselHDX : MainAPI() {
     }
 
     /**
-     * Opens a hidden WebView on a listing page and lets the JS challenge pass,
-     * then reads the cf_clearance cookie from the WebView cookie jar.
+     * Opens a hidden WebView on a listing page and lets the JS challenge pass.
      *
-     * A listing page is used on purpose: the landing page is not challenged,
-     * so warming it would leave us without any cookie.
+     * A listing page is used on purpose: the landing page is not a listing,
+     * so it would not give us the clearance needed for the sections.
+     *
+     * The first attempt uses the plain WebView user agent. If no clearance
+     * arrives, a second attempt uses a desktop user agent: some TV WebViews
+     * are rejected by Cloudflare as old browsers and only pass when they
+     * announce a current Chrome.
      */
     private suspend fun solveWithWebView() {
+        if (attemptSolve(null)) return
+        attemptSolve(USER_AGENT)
+    }
+
+    /**
+     * @param userAgent null keeps the default WebView user agent.
+     * @return true when a usable cf_clearance cookie was obtained.
+     */
+    private suspend fun attemptSolve(userAgent: String?): Boolean {
+        cfCookie = null
         // A stale clearance from an earlier session must not make the callback
         // below report success before this challenge actually passed.
         val staleCookie = cookieFromJar()
@@ -175,50 +192,67 @@ class FaselHDX : MainAPI() {
         } catch (_: Throwable) {
         }
 
-        val resolver = WebViewResolver(
-            // Never treat a matching URL as "done"; the callback below decides.
-            interceptUrl = Regex(".^"),
-            // Fire the callback for every request the WebView makes.
-            additionalUrls = listOf(Regex(".")),
-            // Cloudflare wants the plain WebView user agent.
-            userAgent = null,
-            // OkHttp inside the WebView breaks Cloudflare's cookie handling.
-            useOkhttp = false,
-            timeout = CF_SOLVE_TIMEOUT_MS
-        )
+        val resolver = try {
+            WebViewResolver(
+                // Never treat a matching URL as "done"; the callback decides.
+                interceptUrl = Regex(".^"),
+                // Fire the callback for every request the WebView makes.
+                additionalUrls = listOf(Regex(".")),
+                userAgent = userAgent,
+                // OkHttp inside the WebView breaks Cloudflare's cookies.
+                useOkhttp = false,
+                timeout = CF_SOLVE_TIMEOUT_MS
+            )
+        } catch (_: Throwable) {
+            return false
+        }
+
+        // Same headers the user agent of the solved challenge page sent.
+        var solvedAgent: String? = null
         try {
-            resolver.resolveUsingWebView("$mainUrl/most_recent") {
-                val current = cookieFromJar()
-                current != null && current != staleCookie
+            resolver.resolveUsingWebView("$mainUrl/most_recent") { request: Request ->
+                // Reading the cookie from the intercepted request works even
+                // when the device's cookie jar cannot be read back or syncs
+                // late, which is common on TV boxes.
+                request.header("User-Agent")
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { solvedAgent = it }
+                request.header("Cookie")
+                    ?.takeIf { it.contains("cf_clearance") }
+                    ?.let { cfCookie = it }
+                val found = cfCookie
+                found != null && found != staleCookie
             }
         } catch (_: Throwable) {
         }
 
-        var cookie = cookieFromJar()
+        var cookie = cfCookie ?: cookieFromJar()?.takeIf { it != staleCookie }
         if (cookie == null) {
             // Slower devices sync the WebView cookie jar a bit late.
             var waited = 0L
             while (cookie == null && waited < CF_SOLVE_POLL_MS) {
                 delay(500)
                 waited += 500
-                cookie = cookieFromJar()
+                cookie = cfCookie ?: cookieFromJar()?.takeIf { it != staleCookie }
             }
         }
+        if (cookie.isNullOrBlank()) return false
 
         // The clearance is bound to the user agent that obtained it.
-        cfUserAgent = WebViewResolver.webViewUserAgent
-            ?.takeIf { it.isNotBlank() } ?: USER_AGENT
+        cfUserAgent = solvedAgent
+            ?: WebViewResolver.webViewUserAgent?.takeIf { it.isNotBlank() }
+            ?: userAgent
+            ?: USER_AGENT
 
-        if (!cookie.isNullOrBlank() && cookie != staleCookie) {
-            cfCookie = cookie
-            cfSolved = true
-            try {
-                CookieManager.getInstance().flush()
-            } catch (_: Throwable) {
-            }
-        } else {
-            cfSolved = false
+        cfCookie = cookie
+        cfSolved = true
+        // Keep the clearance for the next app start, when possible.
+        try {
+            CookieManager.getInstance().setCookie(mainUrl, cookie)
+            CookieManager.getInstance().flush()
+        } catch (_: Throwable) {
         }
+        return true
     }
 
     private fun cfHeaders(url: String, extra: Map<String, String> = emptyMap()): Map<String, String> {
