@@ -1,4 +1,4 @@
-version = 23
+version = 24
 
 cloudstream {
     description = "Arabic movies, series, anime and dramas from FaselHD (faselhd.cc)"
@@ -11,4 +11,8 @@ cloudstream {
     tvTypes = listOf("TvSeries", "Movie", "Anime", "AsianDrama")
 
     iconUrl = "https://www.google.com/s2/favicons?domain=faselhd.cc&sz=%size%"
+}
+
+dependencies {
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.1")
 }

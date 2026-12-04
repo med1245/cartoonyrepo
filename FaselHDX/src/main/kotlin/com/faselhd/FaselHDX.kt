@@ -6,6 +6,8 @@ import com.lagradost.cloudstream3.network.CloudflareKiller
 import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
 import com.lagradost.nicehttp.requestCreator
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withTimeoutOrNull
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.util.concurrent.atomic.AtomicBoolean
@@ -21,37 +23,51 @@ class FaselHDX : MainAPI() {
         TvType.Movie, TvType.TvSeries, TvType.Anime, TvType.AsianDrama
     )
 
+    // Cloudstream will give up on a section after this many ms instead of
+    // waiting forever if the Cloudflare WebView solve hangs.
+    override val getMainPageTimeoutMs: Long? = 30_000L
+    override val searchTimeoutMs: Long? = 25_000L
+    override val loadTimeoutMs: Long? = 25_000L
+
     private val cfKiller = CloudflareKiller()
 
     // Cloudflare warm-up: solve the JS challenge exactly once and reuse the
-    // clearance cookie for every subsequent request. Without this the main
-    // page (10 sections loaded in parallel) spins up 10 WebView-based
-    // challenge solvers at once → the home screen takes 30–60s to render.
+    // clearance cookie for every subsequent request. All main-page sections
+    // wait on a single CompletableDeferred so only ONE WebView-based solve
+    // runs instead of 10 in parallel (which caused 30–60s hangs).
     private val cfWarming = AtomicBoolean(false)
-    @Volatile private var cfWarmed = false
+    private val cfWarmed = CompletableDeferred<Boolean>()
 
-    private suspend fun ensureCloudflareWarm() {
-        if (cfWarmed) return
+    private suspend fun ensureCloudflareWarm(): Boolean {
+        if (cfWarmed.isCompleted) return cfWarmed.await()
         if (cfWarming.compareAndSet(false, true)) {
-            // We are the first to arrive; solve the challenge once.
-            try {
-                app.get(
-                    mainUrl,
-                    interceptor = cfKiller,
-                    headers = mapOf("User-Agent" to USER_AGENT)
-                )
-                cfWarmed = true
-            } catch (_: Exception) {
-                // Let another request retry later.
-                cfWarming.set(false)
+            // We are the first to arrive — perform the single warm-up solve.
+            val ok = try {
+                withTimeoutOrNull(CF_WARM_TIMEOUT_MS) {
+                    app.get(
+                        mainUrl,
+                        interceptor = cfKiller,
+                        headers = mapOf("User-Agent" to USER_AGENT)
+                    )
+                    true
+                } ?: false
+            } catch (_: Throwable) {
+                false
             }
+            cfWarmed.complete(ok)
+            return ok
         }
-        // If another coroutine is already warming, just proceed: our own
-        // request still goes through the cfKiller interceptor and will pick
-        // up the cached clearance cookie as soon as it is available.
+        // Another coroutine is warming — wait for its result (with timeout).
+        return try {
+            withTimeoutOrNull(CF_WARM_TIMEOUT_MS) { cfWarmed.await() } ?: false
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     companion object {
+        private const val CF_WARM_TIMEOUT_MS = 20_000L
+        private const val REQUEST_TIMEOUT_MS = 25_000L
         private const val USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
             "(KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36"
@@ -71,22 +87,25 @@ class FaselHDX : MainAPI() {
     )
 
     // ──────────────────────────────────────────────────────────────────────────
-    // Cloudflare-aware HTTP GET
+    // Cloudflare-aware HTTP GET — returns null on timeout/error so callers can
+    // fail gracefully instead of hanging the whole home page.
     // ──────────────────────────────────────────────────────────────────────────
-    private suspend fun cfGet(url: String, referer: String? = null): Document {
+    private suspend fun cfGet(url: String, referer: String? = null): Document? {
         ensureCloudflareWarm()
         val h = mapOf("User-Agent" to USER_AGENT)
-        // Always go through the cfKiller interceptor: it passes the response
-        // through untouched when there is no challenge, and solves + caches
-        // the clearance cookie when there is one. This avoids the previous
-        // wasted first request that always returned the 403 challenge page.
-        val response = app.get(url, referer = referer, interceptor = cfKiller, headers = h)
-        val doc = response.document
-        if (isCloudflareChallenge(doc)) {
-            // Interceptor missed it (rare); solve again explicitly.
-            return app.get(url, referer = referer, interceptor = cfKiller, headers = h).document
+        return try {
+            withTimeoutOrNull(REQUEST_TIMEOUT_MS) {
+                val doc = app.get(url, referer = referer, interceptor = cfKiller, headers = h).document
+                if (isCloudflareChallenge(doc)) {
+                    // Interceptor missed it (rare); one explicit retry.
+                    app.get(url, referer = referer, interceptor = cfKiller, headers = h).document
+                } else {
+                    doc
+                }
+            }
+        } catch (_: Throwable) {
+            null
         }
-        return doc
     }
 
     private fun isCloudflareChallenge(doc: Document): Boolean {
@@ -103,7 +122,8 @@ class FaselHDX : MainAPI() {
         val url = if (page == 1) request.data else "${request.data.trimEnd('/')}/page/$page"
         val doc = cfGet(url)
         // Listing/category pages use div.postDiv; the home page uses div.blockMovie.
-        val list = doc.select("div.postDiv, div.blockMovie").mapNotNull { it.toSearchResult() }
+        val list = doc?.select("div.postDiv, div.blockMovie")?.mapNotNull { it.toSearchResult() }
+            ?: emptyList()
         return newHomePageResponse(request.name, list)
     }
 
@@ -130,19 +150,21 @@ class FaselHDX : MainAPI() {
         ensureCloudflareWarm()
         val ajaxUrl = "$mainUrl/wp-admin/admin-ajax.php"
         val doc = try {
-            app.post(
-                ajaxUrl,
-                data = mapOf("action" to "dtc_live", "trsearch" to query),
-                referer = mainUrl,
-                interceptor = cfKiller,
-                headers = mapOf(
-                    "User-Agent" to USER_AGENT,
-                    "X-Requested-With" to "XMLHttpRequest"
-                )
-            ).document
-        } catch (_: Exception) {
-            return emptyList()
-        }
+            withTimeoutOrNull(REQUEST_TIMEOUT_MS) {
+                app.post(
+                    ajaxUrl,
+                    data = mapOf("action" to "dtc_live", "trsearch" to query),
+                    referer = mainUrl,
+                    interceptor = cfKiller,
+                    headers = mapOf(
+                        "User-Agent" to USER_AGENT,
+                        "X-Requested-With" to "XMLHttpRequest"
+                    )
+                ).document
+            }
+        } catch (_: Throwable) {
+            null
+        } ?: return emptyList()
         return doc.select("div.postDiv").mapNotNull { it.toSearchResult() }
     }
 
@@ -150,7 +172,7 @@ class FaselHDX : MainAPI() {
     // Load (detail page)
     // ──────────────────────────────────────────────────────────────────────────
     override suspend fun load(url: String): LoadResponse? {
-        val doc = cfGet(url)
+        val doc = cfGet(url) ?: return null
         val title = doc.selectFirst(".singleInfo .title, .singleInfo h1, div.title")
             ?.ownText()?.trim()?.takeIf { it.isNotEmpty() }
             ?: doc.selectFirst("title")?.text()
@@ -198,7 +220,7 @@ class FaselHDX : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val doc = cfGet(data)
+        val doc = cfGet(data) ?: return false
 
         // Collect every server (player) URL: the iframe plus each server tab.
         val playerUrls = LinkedHashSet<String>()
