@@ -8,6 +8,7 @@ import com.lagradost.cloudstream3.utils.*
 import com.lagradost.nicehttp.requestCreator
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
+import java.util.concurrent.atomic.AtomicBoolean
 
 class FaselHDX : MainAPI() {
     override var mainUrl = "https://www.faselhd.cc"
@@ -21,6 +22,34 @@ class FaselHDX : MainAPI() {
     )
 
     private val cfKiller = CloudflareKiller()
+
+    // Cloudflare warm-up: solve the JS challenge exactly once and reuse the
+    // clearance cookie for every subsequent request. Without this the main
+    // page (10 sections loaded in parallel) spins up 10 WebView-based
+    // challenge solvers at once → the home screen takes 30–60s to render.
+    private val cfWarming = AtomicBoolean(false)
+    @Volatile private var cfWarmed = false
+
+    private suspend fun ensureCloudflareWarm() {
+        if (cfWarmed) return
+        if (cfWarming.compareAndSet(false, true)) {
+            // We are the first to arrive; solve the challenge once.
+            try {
+                app.get(
+                    mainUrl,
+                    interceptor = cfKiller,
+                    headers = mapOf("User-Agent" to USER_AGENT)
+                )
+                cfWarmed = true
+            } catch (_: Exception) {
+                // Let another request retry later.
+                cfWarming.set(false)
+            }
+        }
+        // If another coroutine is already warming, just proceed: our own
+        // request still goes through the cfKiller interceptor and will pick
+        // up the cached clearance cookie as soon as it is available.
+    }
 
     companion object {
         private const val USER_AGENT =
@@ -45,13 +74,26 @@ class FaselHDX : MainAPI() {
     // Cloudflare-aware HTTP GET
     // ──────────────────────────────────────────────────────────────────────────
     private suspend fun cfGet(url: String, referer: String? = null): Document {
+        ensureCloudflareWarm()
         val h = mapOf("User-Agent" to USER_AGENT)
-        var doc = app.get(url, referer = referer, headers = h).document
-        if (doc.selectFirst("title")?.text()
-                ?.contains("Just a moment", ignoreCase = true) == true) {
-            doc = app.get(url, referer = referer, interceptor = cfKiller, headers = h).document
+        // Always go through the cfKiller interceptor: it passes the response
+        // through untouched when there is no challenge, and solves + caches
+        // the clearance cookie when there is one. This avoids the previous
+        // wasted first request that always returned the 403 challenge page.
+        val response = app.get(url, referer = referer, interceptor = cfKiller, headers = h)
+        val doc = response.document
+        if (isCloudflareChallenge(doc)) {
+            // Interceptor missed it (rare); solve again explicitly.
+            return app.get(url, referer = referer, interceptor = cfKiller, headers = h).document
         }
         return doc
+    }
+
+    private fun isCloudflareChallenge(doc: Document): Boolean {
+        val title = doc.selectFirst("title")?.text().orEmpty()
+        return title.contains("Just a moment", ignoreCase = true) ||
+                title.contains("Attention Required", ignoreCase = true) ||
+                doc.selectFirst("form#challenge-form, div#cf-challenge-stage, body#challenge-body") != null
     }
 
     // ──────────────────────────────────────────────────────────────────────────
@@ -85,12 +127,14 @@ class FaselHDX : MainAPI() {
     // Search – live search via WordPress admin-ajax (the /?s= route is 403)
     // ──────────────────────────────────────────────────────────────────────────
     override suspend fun search(query: String): List<SearchResponse> {
+        ensureCloudflareWarm()
         val ajaxUrl = "$mainUrl/wp-admin/admin-ajax.php"
         val doc = try {
             app.post(
                 ajaxUrl,
                 data = mapOf("action" to "dtc_live", "trsearch" to query),
                 referer = mainUrl,
+                interceptor = cfKiller,
                 headers = mapOf(
                     "User-Agent" to USER_AGENT,
                     "X-Requested-With" to "XMLHttpRequest"
