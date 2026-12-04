@@ -75,6 +75,8 @@ class FaselHDX : MainAPI() {
     @Volatile private var cfSolved = false
     @Volatile private var cfSolvedAt = 0L
     @Volatile private var cfFailedAt = 0L
+    // A failed pre-warm must not create a "no items" window for the user.
+    @Volatile private var cfQuiet = false
 
     companion object {
         private const val CF_TTL_MS = 20 * 60 * 1000L          // reuse a good clearance cookie
@@ -108,10 +110,13 @@ class FaselHDX : MainAPI() {
      */
     fun prewarm() {
         cfScope.launch {
-            delay(2_000)
+            delay(3_000)
+            cfQuiet = true
             try {
                 ensureCf()
             } catch (_: Throwable) {
+            } finally {
+                cfQuiet = false
             }
         }
     }
@@ -161,8 +166,11 @@ class FaselHDX : MainAPI() {
                     cfScope.async {
                         val solved = solveCf()
                         cfSolved = solved
-                        if (solved) cfSolvedAt = System.currentTimeMillis()
-                        else cfFailedAt = System.currentTimeMillis()
+                        if (solved) {
+                            cfSolvedAt = System.currentTimeMillis()
+                        } else if (!cfQuiet) {
+                            cfFailedAt = System.currentTimeMillis()
+                        }
                         solved
                     }.also { cfJob = it }
                 }
