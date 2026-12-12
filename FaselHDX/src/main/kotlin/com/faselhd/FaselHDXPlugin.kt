@@ -9,8 +9,9 @@ class FaselHDXPlugin : Plugin() {
     override fun load(context: Context) {
         val api = FaselHDX()
         registerMainAPI(api)
-        // Solve the Cloudflare challenge in the background now, so FaselHDX
-        // opens its home page immediately instead of waiting for it.
+        // Warm the Cloudflare clearance while the user is still in the app,
+        // so opening FaselHDX shows its home page at once. A failure here is
+        // ignored: the first page request solves it again.
         try {
             api.prewarm()
         } catch (_: Throwable) {
