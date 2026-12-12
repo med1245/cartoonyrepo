@@ -4,40 +4,23 @@ import android.webkit.CookieManager
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
+import com.lagradost.nicehttp.requestCreator
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
-import okhttp3.Request
-import org.json.JSONObject
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
-import java.net.URI
-import java.net.URLDecoder
-import java.net.URLEncoder
 
-/**
- * faselhd.cc, with faselhd.online as a mirror.
- *
- * 1. The site is read from faselhd.cc. Cloudflare protects it, so one WebView
- *    gets the cf_clearance cookie, and the plugin sends that cookie with every
- *    request. This uses only APIs that are the same in every CloudStream
- *    version (app.get/app.post, WebViewResolver).
- * 2. If the device cannot pass the check (an Android TV WebView is often
- *    refused as an old browser), the plugin switches to faselhd.online for the
- *    rest of the session. That host has the same catalog and needs no check,
- *    so the TV still shows the home page, search, details and links.
- */
 class FaselHDX : MainAPI() {
-    private val site = "https://www.faselhd.cc"
-    private val mirror = "https://faselhd.online"
-
-    override var mainUrl = site
+    override var mainUrl = "https://www.faselhd.cc"
     override var name = "FaselHDX"
+    override val usesWebView = true
     override val hasMainPage = true
     override var lang = "ar"
     override val hasDownloadSupport = true
@@ -45,215 +28,263 @@ class FaselHDX : MainAPI() {
         TvType.Movie, TvType.TvSeries, TvType.Anime, TvType.AsianDrama
     )
 
-    // The first Cloudflare solve is slow, and the app kills a section at 30 s.
-    override val getMainPageTimeoutMs: Long? = 120_000L
-    override val loadLinksTimeoutMs: Long? = 90_000L
+    // The app kills the whole home page after 30 s; allow room for one
+    // Cloudflare solve plus the section requests.
+    override val getMainPageTimeoutMs: Long? = 90_000L
+    override val searchTimeoutMs: Long? = 60_000L
+    override val loadTimeoutMs: Long? = 45_000L
+    override val loadLinksTimeoutMs: Long? = 60_000L
+
+    /*
+     * faselhd.cc serves its landing page (/), but every listing page
+     * (/most_recent, /series, /movies, search AJAX, …) is behind a Cloudflare
+     * "Just a moment..." managed challenge, so a WebView has to pass it once.
+     *
+     * The challenge is solved in a hidden WebView, but only ONE solve runs per
+     * session (guarded by a Mutex): CloudStream asks all home sections in
+     * parallel, and starting one WebView per section is what made the home page
+     * hang. The resulting cf_clearance cookie is read straight from the WebView
+     * cookie jar, reused for every plain HTTP request, and picked up again after
+     * an app restart (the jar is persistent), so only the very first load of a
+     * device needs to wait for a WebView.
+     *
+     * Slow devices (Android TV boxes) take a while to run the challenge and to
+     * sync the cookie jar, so the solve gets a generous budget, the cookie is
+     * polled for a few seconds, and a challenged request is retried once after
+     * the solve instead of failing immediately. A failed solve is cached for a
+     * short while so a locked-out device shows "no items" quickly instead of
+     * hanging the whole home page.
+     */
+    private val cfLock = Mutex()
+    private val cfScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    @Volatile private var cfJob: Deferred<Unit>? = null
+    @Volatile private var cfCookie: String? = null
+    @Volatile private var cfUserAgent: String = USER_AGENT
+    @Volatile private var cfSolved = false
+    @Volatile private var cfSolvedAt = 0L
 
     companion object {
-        private const val CF_TTL_MS = 20 * 60 * 1000L      // reuse a working cookie
-        private const val CF_SOLVE_TIMEOUT_MS = 45_000L    // WebView budget
-        private const val REQUEST_TIMEOUT_MS = 25_000L
+        private const val CF_TTL_MS = 20 * 60 * 1000L          // reuse a good clearance cookie
+        private const val CF_FAIL_TTL_MS = 60 * 1000L           // do not loop on a failed solve
+        private const val CF_SOLVE_TIMEOUT_MS = 45_000L         // WebView budget for one challenge
+        private const val CF_SOLVE_WAIT_MS = 55_000L            // max wait for the single solve
+        private const val CF_SOLVE_POLL_MS = 6_000L             // wait for the cookie jar to sync
+        private const val REQUEST_TIMEOUT_MS = 25_000L          // every plain HTTP request
+        private const val PLAYER_VIEW_TIMEOUT_MS = 20_000L
         private const val USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-            "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+            "(KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36"
     }
 
-    /** A home row; [mirrorPath] is null when the mirror has no such list. */
-    private data class Row(val label: String, val ccPath: String, val mirrorPath: String?)
-
-    private val rows = listOf(
-        Row("المضاف حديثاَ", "/most_recent", "/recent"),
-        Row("مسلسلات", "/series", "/series"),
-        Row("أفلام", "/movies", "/movies"),
-        Row("مسلسلات آسيوية", "/asian-series", "/category/مسلسلات-آسيوية/"),
-        Row("الأنمي", "/anime", "/category/مسلسلات-أنمي/"),
-        Row("أفلام آسيوية", "/asian-movies", "/category/أفلام-آسيوية/"),
-        Row("أفلام أنمي", "/anime-movies", "/category/أفلام-أنمي/"),
-        Row("أفلام مدبلجة", "/dubbed-movies", null),
-        Row("أفلام هندية", "/hindi", null),
-        Row("البرامج التلفزيونية", "/tvshows", null),
+    override val mainPage = mainPageOf(
+        "$mainUrl/most_recent"   to "المضاف حديثاَ",
+        "$mainUrl/series"        to "مسلسلات",
+        "$mainUrl/movies"        to "أفلام",
+        "$mainUrl/asian-series"  to "مسلسلات آسيوية",
+        "$mainUrl/anime"         to "الأنمي",
+        "$mainUrl/tvshows"       to "البرامج التلفزيونية",
+        "$mainUrl/dubbed-movies" to "أفلام مدبلجة",
+        "$mainUrl/hindi"         to "أفلام هندية",
+        "$mainUrl/asian-movies"  to "أفلام آسيوية",
+        "$mainUrl/anime-movies"  to "أفلام أنمي",
     )
 
-    override val mainPage = mainPageOf(*rows.map { "$site${it.ccPath}" to it.label }.toTypedArray())
-
-    @Volatile private var mirrorMode = false
-    @Volatile private var cfCookie: String? = null
-    @Volatile private var cfSolvedAt = 0L
-    private val cfLock = Mutex()
-    private val warmScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-
-    /** Gets the clearance while the app loads the plugins, not on first visit. */
-    fun prewarm() {
-        warmScope.launch {
-            delay(3_000)
-            try {
-                ensureCf()
-            } catch (_: Throwable) {
-            }
-        }
-    }
-
     // ──────────────────────────────────────────────────────────────────────────
-    // Cloudflare clearance
+    // Cloudflare clearance: solve once, reuse everywhere
     // ──────────────────────────────────────────────────────────────────────────
 
-    private fun jarCookie(): String? = try {
-        CookieManager.getInstance()?.getCookie(site)?.takeIf { it.contains("cf_clearance") }
-    } catch (_: Throwable) {
-        null
-    }
+    private fun cfIsFresh(): Boolean =
+        cfSolved && !cfCookie.isNullOrBlank() &&
+                System.currentTimeMillis() - cfSolvedAt < CF_TTL_MS
 
-    private fun fresh(): String? {
-        val cookie = cfCookie ?: return null
-        return if (System.currentTimeMillis() - cfSolvedAt <= CF_TTL_MS) cookie else null
-    }
+    private fun cfRecentlyFailed(): Boolean =
+        !cfSolved && cfSolvedAt > 0L &&
+                System.currentTimeMillis() - cfSolvedAt < CF_FAIL_TTL_MS
 
-    private suspend fun ensureCf(): String? {
-        fresh()?.let { return it }
-        // A cookie from an earlier app start is still in the cookie jar.
-        jarCookie()?.let {
-            cfCookie = it
-            cfSolvedAt = System.currentTimeMillis()
-            return it
-        }
-        return cfLock.withLock {
-            // Home sections ask at the same time; only one solve may run.
-            val current = cfCookie
-            if (current != null && System.currentTimeMillis() - cfSolvedAt < 60_000L) {
-                return@withLock current
-            }
-            val solved = solveCf()
-            cfCookie = solved
-            cfSolvedAt = if (solved != null) System.currentTimeMillis() else 0L
-            solved
+    /**
+     * cf_clearance cookie currently stored in this app's WebView cookie jar.
+     * The jar survives app restarts, so a device that solved the challenge once
+     * does not need a WebView again until the cookie expires.
+     */
+    private fun cookieFromJar(): String? {
+        return try {
+            CookieManager.getInstance()?.getCookie(mainUrl)
+                ?.takeIf { it.contains("cf_clearance") }
+        } catch (_: Throwable) {
+            null
         }
     }
 
-    /** Opens one hidden WebView and keeps the clearance cookie it receives. */
-    private suspend fun solveCf(): String? {
-        val before = jarCookie()
-        var captured: String? = null
-        try {
-            WebViewResolver(
-                interceptUrl = Regex(".^"),          // never stop on a URL
-                additionalUrls = listOf(Regex(".")),
-                userAgent = USER_AGENT,
-                useOkhttp = false,                   // OkHttp breaks the cookies
-                timeout = CF_SOLVE_TIMEOUT_MS
-            ).resolveUsingWebView("$site/") { request: Request ->
-                val cookie = request.header("Cookie")
-                if (cookie != null && cookie.contains("cf_clearance")) {
-                    captured = cookie
-                    true
+    /**
+     * Waits (up to [CF_SOLVE_WAIT_MS]) for the single background Cloudflare
+     * solve. The solve runs in its own scope because the WebView call blocks the
+     * thread it is called on; waiting for it inline is what used to freeze the
+     * whole home page.
+     * Returns true when a usable cf_clearance cookie is available.
+     */
+    private suspend fun ensureCf(): Boolean {
+        if (cfIsFresh()) return true
+        if (cfRecentlyFailed()) return false
+
+        val job = try {
+            cfLock.withLock {
+                val running = cfJob
+                if (running != null && running.isActive) {
+                    running
                 } else {
-                    false
+                    cfScope.async {
+                        try {
+                            solveWithWebView()
+                        } finally {
+                            cfSolvedAt = System.currentTimeMillis()
+                        }
+                    }.also { cfJob = it }
                 }
             }
         } catch (_: Throwable) {
+            return false
         }
 
-        val cookie = captured ?: jarCookie()?.takeIf { it != before } ?: return null
-        try {
-            val manager = CookieManager.getInstance()
-            manager.setCookie(site, cookie)
-            manager.setCookie("https://faselhd.cc", cookie)
-            manager.flush()
+        return try {
+            withTimeoutOrNull(CF_SOLVE_WAIT_MS) { job.await() } != null && cfIsFresh()
         } catch (_: Throwable) {
+            false
         }
-        return cookie
     }
 
-    // ──────────────────────────────────────────────────────────────────────────
-    // Requests
-    // ──────────────────────────────────────────────────────────────────────────
+    private fun invalidateCf() {
+        cfCookie = null
+        cfSolved = false
+        cfSolvedAt = System.currentTimeMillis()
+    }
 
-    private fun ccHeaders(): Map<String, String> {
-        val headers = HashMap<String, String>()
-        headers["User-Agent"] = USER_AGENT
-        (cfCookie ?: jarCookie())?.let { headers["Cookie"] = it }
+    /**
+     * Opens a hidden WebView on a listing page and lets the JS challenge pass,
+     * then reads the cf_clearance cookie from the WebView cookie jar.
+     *
+     * A listing page is used on purpose: the landing page is not challenged,
+     * so warming it would leave us without any cookie.
+     */
+    private suspend fun solveWithWebView() {
+        // A stale clearance from an earlier session must not make the callback
+        // below report success before this challenge actually passed.
+        val staleCookie = cookieFromJar()
+        try {
+            CookieManager.getInstance().removeAllCookies(null)
+        } catch (_: Throwable) {
+        }
+
+        val resolver = WebViewResolver(
+            // Never treat a matching URL as "done"; the callback below decides.
+            interceptUrl = Regex(".^"),
+            // Fire the callback for every request the WebView makes.
+            additionalUrls = listOf(Regex(".")),
+            // Cloudflare wants the plain WebView user agent.
+            userAgent = null,
+            // OkHttp inside the WebView breaks Cloudflare's cookie handling.
+            useOkhttp = false,
+            timeout = CF_SOLVE_TIMEOUT_MS
+        )
+        try {
+            resolver.resolveUsingWebView("$mainUrl/most_recent") {
+                val current = cookieFromJar()
+                current != null && current != staleCookie
+            }
+        } catch (_: Throwable) {
+        }
+
+        var cookie = cookieFromJar()
+        if (cookie == null) {
+            // Slower devices sync the WebView cookie jar a bit late.
+            var waited = 0L
+            while (cookie == null && waited < CF_SOLVE_POLL_MS) {
+                delay(500)
+                waited += 500
+                cookie = cookieFromJar()
+            }
+        }
+
+        // The clearance is bound to the user agent that obtained it.
+        cfUserAgent = WebViewResolver.webViewUserAgent
+            ?.takeIf { it.isNotBlank() } ?: USER_AGENT
+
+        if (!cookie.isNullOrBlank() && cookie != staleCookie) {
+            cfCookie = cookie
+            cfSolved = true
+            try {
+                CookieManager.getInstance().flush()
+            } catch (_: Throwable) {
+            }
+        } else {
+            cfSolved = false
+        }
+    }
+
+    private fun cfHeaders(url: String, extra: Map<String, String> = emptyMap()): Map<String, String> {
+        val headers = HashMap<String, String>(extra)
+        headers["User-Agent"] = cfUserAgent.ifBlank { USER_AGENT }
+        headers.putIfAbsent("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+        headers.putIfAbsent("Accept-Language", "ar,en-US;q=0.9,en;q=0.8")
+        // cf_clearance is scoped to faselhd.cc; never leak it to player hosts.
+        if (url.contains("faselhd.cc", ignoreCase = true)) {
+            cfCookie?.takeIf { it.isNotBlank() }?.let { headers["Cookie"] = it }
+        }
         return headers
     }
 
-    private fun isChallenge(doc: Document): Boolean {
-        val title = doc.selectFirst("title")?.text().orEmpty()
-        return title.contains("Just a moment", ignoreCase = true) ||
-                title.contains("Attention Required", ignoreCase = true) ||
-                doc.selectFirst("form#challenge-form, div#cf-challenge-stage") != null
-    }
-
-    private suspend fun fetch(url: String, referer: String? = null): Document? = try {
-        withTimeoutOrNull(REQUEST_TIMEOUT_MS) {
-            app.get(url, referer = referer, headers = ccHeaders()).document
+    private suspend fun fetchDocument(url: String, referer: String? = null): Document? {
+        return try {
+            withTimeoutOrNull(REQUEST_TIMEOUT_MS) {
+                app.get(url, referer = referer, headers = cfHeaders(url)).document
+            }
+        } catch (_: Throwable) {
+            null
         }
-    } catch (_: Throwable) {
-        null
     }
 
-    /** A faselhd.cc page, or null when Cloudflare blocks this device. */
-    private suspend fun ccPage(url: String, referer: String? = null): Document? {
-        var doc = fetch(url, referer)
-        if (doc != null && !isChallenge(doc)) return doc
+    /**
+     * Plain request with the clearance cookie; when Cloudflare still challenges
+     * it (cookie missing, expired, or the jar was not synced yet) the challenge
+     * is solved and the request is retried once.
+     */
+    private suspend fun cfGet(url: String, referer: String? = null): Document? {
+        // Pick up a clearance left over from an earlier app session.
+        if (cfCookie == null) cfCookie = cookieFromJar()
 
-        if (ensureCf() == null) return doc?.takeIf { !isChallenge(it) }
-        doc = fetch(url, referer)
-        if (doc != null && !isChallenge(doc)) return doc
+        var doc = fetchDocument(url, referer)
+        if (doc != null && !isCloudflareChallenge(doc)) return doc
 
-        cfCookie = null   // not accepted: solve again on the next visit
-        cfSolvedAt = 0L
+        if (!ensureCf()) return null
+
+        doc = fetchDocument(url, referer)
+        if (doc != null && !isCloudflareChallenge(doc)) return doc
+
+        // The clearance we used is not accepted; force a new solve next time.
+        if (doc == null || isCloudflareChallenge(doc)) invalidateCf()
         return null
     }
 
-    /** A faselhd.online page. The mirror needs no check. */
-    private suspend fun mirrorPage(url: String): Document? = try {
-        withTimeoutOrNull(REQUEST_TIMEOUT_MS) {
-            app.get(url, headers = mapOf("User-Agent" to USER_AGENT)).document
-        }
-    } catch (_: Throwable) {
-        null
+    private fun isCloudflareChallenge(doc: Document): Boolean {
+        val title = doc.selectFirst("title")?.text().orEmpty()
+        return title.contains("Just a moment", ignoreCase = true) ||
+                title.contains("Attention Required", ignoreCase = true) ||
+                doc.selectFirst("form#challenge-form, div#cf-challenge-stage, body#challenge-body") != null
     }
-
-    private fun toMirror(url: String): String =
-        if (url.startsWith(site)) mirror + url.removePrefix(site) else url
 
     // ──────────────────────────────────────────────────────────────────────────
     // Main Page
     // ──────────────────────────────────────────────────────────────────────────
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        val row = rows.firstOrNull { request.data.endsWith(it.ccPath) } ?: rows.first()
-
-        if (!mirrorMode) {
-            val doc = ccPage(ccPageUrl(row, page))
-            if (doc != null) {
-                // Listings use div.postDiv, the home page uses div.blockMovie.
-                val list = doc.select("div.postDiv, div.blockMovie").mapNotNull { it.ccCard() }
-                return newHomePageResponse(request, list)
-            }
-            mirrorMode = true
-        }
-
-        val path = row.mirrorPath ?: return newHomePageResponse(request, emptyList())
-        val doc = mirrorPage(mirrorPageUrl(path, page))
-            ?: return newHomePageResponse(request, emptyList())
-        // The mirror home page uses article.cinema-card, listings div.list-movie.
-        val list = doc.select("article.cinema-card, div.list-movie").mapNotNull { it.mirrorCard() }
-        return newHomePageResponse(request, list)
+        val url = if (page == 1) request.data else "${request.data.trimEnd('/')}/page/$page"
+        val doc = cfGet(url)
+        // Listing/category pages use div.postDiv; the home page uses div.blockMovie.
+        val list = doc?.select("div.postDiv, div.blockMovie")?.mapNotNull { it.toSearchResult() }
+            ?: emptyList()
+        return newHomePageResponse(request.name, list)
     }
 
-    private fun ccPageUrl(row: Row, page: Int): String {
-        val base = "$site${row.ccPath}"
-        return if (page == 1) base else "$base/page/$page"
-    }
-
-    private fun mirrorPageUrl(path: String, page: Int): String {
-        val base = "$mirror$path"
-        return when {
-            page == 1 -> base
-            path == "/recent" -> "$base/$page"
-            else -> "$base?page=$page"
-        }
-    }
-
-    private fun Element.ccCard(): SearchResponse? {
+    private fun Element.toSearchResult(): SearchResponse? {
         val href = selectFirst("a")?.attr("href")?.trim()?.takeIf { it.isNotEmpty() }
             ?: return null
         val title = selectFirst("div.h1, div.h5, .h1, .h5")?.text()?.trim()
@@ -269,75 +300,44 @@ class FaselHDX : MainAPI() {
         }
     }
 
-    private fun Element.mirrorCard(): SearchResponse? {
-        val link = selectFirst("a.cinema-poster") ?: selectFirst("a.list-media") ?: selectFirst("a")
-        val href = link?.attr("href")?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        val title = (selectFirst("div.cinema-card-caption h2 a")
-            ?: selectFirst("a.list-title") ?: selectFirst("h2 a"))?.text()?.trim()
-            ?.takeIf { it.isNotEmpty() } ?: return null
-        val img = selectFirst("img")
-        var posterUrl = img?.attr("src")?.trim().orEmpty()
-            .ifEmpty { img?.attr("data-src").orEmpty() }
-            .ifEmpty { selectFirst("div.media")?.attr("data-src").orEmpty() }
-        if (posterUrl.startsWith("//")) posterUrl = "https:$posterUrl"
-        val quality = selectFirst("span.cinema-quality")?.text() ?: selectFirst("div.quality")?.text()
-        return newMovieSearchResponse(title, href, TvType.Movie) {
-            if (posterUrl.isNotEmpty()) this.posterUrl = posterUrl
-            this.quality = getQualityFromString(quality)
-        }
-    }
-
     // ──────────────────────────────────────────────────────────────────────────
-    // Search
+    // Search – live search via WordPress admin-ajax (the /?s= route is 403)
     // ──────────────────────────────────────────────────────────────────────────
     override suspend fun search(query: String): List<SearchResponse> {
-        if (!mirrorMode) {
-            val first = ccSearchAjax(query)
-            if (first != null) return first.select("div.postDiv").mapNotNull { it.ccCard() }
-            if (ensureCf() != null) {
-                val retry = ccSearchAjax(query)
-                if (retry != null) return retry.select("div.postDiv").mapNotNull { it.ccCard() }
+        val ajaxUrl = "$mainUrl/wp-admin/admin-ajax.php"
+        val request: suspend () -> Document? = {
+            try {
+                withTimeoutOrNull(REQUEST_TIMEOUT_MS) {
+                    app.post(
+                        ajaxUrl,
+                        data = mapOf("action" to "dtc_live", "trsearch" to query),
+                        referer = mainUrl,
+                        headers = cfHeaders(ajaxUrl, mapOf("X-Requested-With" to "XMLHttpRequest"))
+                    ).document
+                }
+            } catch (_: Throwable) {
+                null
             }
-            mirrorMode = true
         }
 
-        val doc = mirrorPage("$mirror/search?q=" + URLEncoder.encode(query, "UTF-8"))
-            ?: return emptyList()
-        return doc.select("article.cinema-card, div.list-movie").mapNotNull { it.mirrorCard() }
-    }
-
-    /** The site's live search endpoint (the /?s= route is 403); null on a challenge. */
-    private suspend fun ccSearchAjax(query: String): Document? {
-        val doc = try {
-            withTimeoutOrNull(REQUEST_TIMEOUT_MS) {
-                app.post(
-                    "$site/wp-admin/admin-ajax.php",
-                    data = mapOf("action" to "dtc_live", "trsearch" to query),
-                    referer = site,
-                    headers = ccHeaders() + mapOf("X-Requested-With" to "XMLHttpRequest")
-                ).document
-            }
-        } catch (_: Throwable) {
-            null
-        } ?: return null
-        return if (isChallenge(doc)) null else doc
+        if (cfCookie == null) cfCookie = cookieFromJar()
+        var doc = request()
+        if (doc == null || isCloudflareChallenge(doc)) {
+            if (!ensureCf()) return emptyList()
+            doc = request()
+        }
+        if (doc == null || isCloudflareChallenge(doc)) {
+            invalidateCf()
+            return emptyList()
+        }
+        return doc.select("div.postDiv").mapNotNull { it.toSearchResult() }
     }
 
     // ──────────────────────────────────────────────────────────────────────────
-    // Load
+    // Load (detail page)
     // ──────────────────────────────────────────────────────────────────────────
     override suspend fun load(url: String): LoadResponse? {
-        if (!mirrorMode) {
-            val doc = ccPage(url)
-            if (doc != null) return parseCc(doc, url)
-            mirrorMode = true
-        }
-
-        val (doc, pageUrl) = mirrorDetail(toMirror(url)) ?: return null
-        return parseMirror(doc, pageUrl)
-    }
-
-    private suspend fun parseCc(doc: Document, url: String): LoadResponse? {
+        val doc = cfGet(url) ?: return null
         val title = doc.selectFirst(".singleInfo .title, .singleInfo h1, div.title")
             ?.ownText()?.trim()?.takeIf { it.isNotEmpty() }
             ?: doc.selectFirst("title")?.text()
@@ -345,21 +345,20 @@ class FaselHDX : MainAPI() {
                 ?.replace(" - فاصل إعلاني", "")
                 ?.trim() ?: ""
         val poster = doc.selectFirst("div.posterImg img")?.attr("src")?.trim()
-        val desc = doc.selectFirst("div.singleDesc p")?.text()
+        val desc   = doc.selectFirst("div.singleDesc p")?.text()
         val infoRows = doc.select("div#singleList div[class*=col-]")
         val year = infoRows.find { it.text().contains("سنة الإنتاج") }
             ?.text()?.let { Regex("""\d{4}""").find(it)?.value?.toIntOrNull() }
         val duration = infoRows.find { it.text().contains("مدة") }
             ?.text()?.substringAfter(":")?.trim()?.filter(Char::isDigit)?.toIntOrNull()
         val episodes = doc.select("div#epAll a").mapNotNull { el ->
-            val epUrl = el.attr("href").trim()
-            if (epUrl.isEmpty()) return@mapNotNull null
+            val epUrl = el.attr("href").trim().ifEmpty { return@mapNotNull null }
             val epTitle = el.text().trim()
             val epNum = Regex("""الحلقة\s*(\d+)""").find(epTitle)
                 ?.groupValues?.get(1)?.toIntOrNull()
             newEpisode(epUrl) { name = epTitle; episode = epNum }
         }
-        val recommendations = doc.select("div.postDiv").mapNotNull { it.ccCard() }
+        val recommendations = doc.select("div.postDiv").mapNotNull { it.toSearchResult() }
         return if (episodes.isEmpty()) {
             newMovieLoadResponse(title, url, TvType.Movie, url) {
                 this.posterUrl = poster; this.year = year
@@ -374,66 +373,11 @@ class FaselHDX : MainAPI() {
         }
     }
 
-    /** A mirror detail page and its URL, found directly or through search. */
-    private suspend fun mirrorDetail(url: String): Pair<Document, String>? {
-        val doc = mirrorPage(url)
-        if (doc != null && doc.selectFirst("h1") != null) return doc to url
-
-        val slug = try {
-            URLDecoder.decode(url.substringBefore('?').trimEnd('/').substringAfterLast('/'), "UTF-8")
-        } catch (_: Throwable) {
-            return null
-        }
-        val words = slug.replace('-', ' ').replace(Regex("""\d+"""), " ")
-            .split(Regex("""\s+""")).filter { it.length > 2 }
-        val query = words.takeLast(5).joinToString(" ")
-        if (query.isBlank()) return null
-
-        val results = mirrorPage("$mirror/search?q=" + URLEncoder.encode(query, "UTF-8"))
-            ?: return null
-        val href = results.select("article.cinema-card, div.list-movie").firstOrNull()?.let { el ->
-            el.selectFirst("a.cinema-poster")?.attr("href")
-                ?: el.selectFirst("a.list-media")?.attr("href")
-        } ?: return null
-        val found = mirrorPage(href) ?: return null
-        return found to href
-    }
-
-    private suspend fun parseMirror(doc: Document, url: String): LoadResponse? {
-        val title = doc.selectFirst("h1")?.text()?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        val poster = doc.selectFirst("meta[property=og:image]")?.attr("content")?.trim()
-        val desc = doc.selectFirst("meta[name=description]")?.attr("content")?.trim()
-        val attrRows = doc.select("div.video-attr")
-        fun attrValue(label: String): String? = attrRows
-            .firstOrNull { it.selectFirst("div.attr")?.text()?.contains(label) == true }
-            ?.selectFirst("div.text")?.text()?.trim()
-        val year = attrValue("تاريخ الإصدار")
-            ?.let { Regex("""\d{4}""").find(it)?.value?.toIntOrNull() }
-        val duration = attrValue("مدة الفيديو")?.filter(Char::isDigit)?.toIntOrNull()
-        val episodes = doc.select("div.episodes a[href]").mapNotNull { el ->
-            val epUrl = el.attr("href").trim()
-            if (epUrl.isEmpty()) return@mapNotNull null
-            val epName = el.selectFirst("div.episode")?.text()?.trim()?.takeIf { it.isNotEmpty() }
-                ?: el.text().trim()
-            val epNum = el.selectFirst("div.name")?.text()?.trim()?.toIntOrNull()
-                ?: Regex("""(\d+)""").find(epName)?.groupValues?.get(1)?.toIntOrNull()
-            newEpisode(epUrl) { name = epName; episode = epNum }
-        }
-        return if (episodes.isEmpty()) {
-            newMovieLoadResponse(title, url, TvType.Movie, url) {
-                this.posterUrl = poster; this.year = year
-                this.plot = desc; this.duration = duration
-            }
-        } else {
-            newTvSeriesLoadResponse(title, url, TvType.TvSeries, episodes) {
-                this.posterUrl = poster; this.year = year
-                this.plot = desc
-            }
-        }
-    }
-
     // ──────────────────────────────────────────────────────────────────────────
     // Load Links
+    // The player (video_player?player_token=…) builds its jwplayer HLS playlist
+    // from heavily obfuscated JS, so the only reliable way to get the master
+    // .m3u8 is to let the page run inside a WebView and intercept the request.
     // ──────────────────────────────────────────────────────────────────────────
     override suspend fun loadLinks(
         data: String,
@@ -441,192 +385,100 @@ class FaselHDX : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        if (!mirrorMode) {
-            val doc = ccPage(data)
-            if (doc != null) {
-                val players = LinkedHashSet<String>()
-                doc.select("iframe[name=player_iframe], iframe[src*=video_player], iframe[data-src*=video_player]")
-                    .forEach { f ->
-                        val u = f.attr("data-src").ifBlank { f.attr("src") }.trim()
-                        if (u.startsWith("http")) players.add(u)
-                    }
-                doc.select("ul.tabs-ul li[onclick], li[onclick*=video_player]").forEach { li ->
-                    Regex("""(https?://[^'\"]*video_player\?player_token=[^'\"]+)""")
-                        .find(li.attr("onclick"))
-                        ?.groupValues?.get(1)?.trim()
-                        ?.let { players.add(it) }
-                }
-                var found = false
-                for (player in players) {
-                    if (resolvePlayer(player, data, subtitleCallback, callback)) found = true
-                }
-                if (found) return true
+        val doc = cfGet(data) ?: return false
+
+        // Collect every server (player) URL: the iframe plus each server tab.
+        val playerUrls = LinkedHashSet<String>()
+        doc.select("iframe[name=player_iframe], iframe[src*=video_player], iframe[data-src*=video_player]")
+            .forEach { f ->
+                val u = f.attr("data-src").ifBlank { f.attr("src") }.trim()
+                if (u.startsWith("http")) playerUrls.add(u)
             }
-            mirrorMode = true
+        doc.select("ul.tabs-ul li[onclick], li[onclick*=video_player]").forEach { li ->
+            Regex("""(https?://[^'"]*video_player\?player_token=[^'"]+)""")
+                .find(li.attr("onclick"))
+                ?.groupValues?.get(1)?.trim()
+                ?.let { playerUrls.add(it) }
         }
+        if (playerUrls.isEmpty()) return false
 
-        val (doc, referer) = mirrorDetail(toMirror(data)) ?: return false
-        val servers = doc.select("button.btn-service[data-embed]")
-        if (servers.isEmpty()) return false
-
-        var found = false
-        for (server in servers) {
-            val id = server.attr("data-embed").trim()
-            if (id.isEmpty()) continue
-            val serverName = server.selectFirst("span.name")?.text()?.trim()?.takeIf { it.isNotEmpty() }
-                ?: server.text().trim()
-            val frame = try {
-                withTimeoutOrNull(REQUEST_TIMEOUT_MS) {
-                    app.post(
-                        "$mirror/ajax/embed",
-                        data = mapOf("id" to id),
-                        referer = referer,
-                        headers = mapOf("User-Agent" to USER_AGENT)
-                    ).text
-                }
-            } catch (_: Throwable) {
-                null
-            } ?: continue
-            val src = Regex("""src="([^"]+)"""").find(frame)?.groupValues?.get(1)?.trim()
-            if (src.isNullOrEmpty() || !src.startsWith("http")) continue
-            if (resolvePlayer(src, referer, subtitleCallback, callback, serverName)) found = true
+        var anyFound = false
+        for (playerUrl in playerUrls) {
+            if (resolveWithWebView(playerUrl, data, callback)) anyFound = true
         }
-        return found
+        return anyFound
     }
 
     /**
-     * Turns one player URL into stream links:
-     * 1. the app's own extractors (fast, no WebView),
-     * 2. the player's JSON API (works when the app has no extractor for it),
-     * 3. the player page in a WebView, with the stream request caught.
+     * The player host can have its own Cloudflare protection, so only touch
+     * CloudflareKiller when a cheap probe actually hits a challenge. This keeps
+     * the old behaviour without a second blocking WebView on every title.
      */
-    private suspend fun resolvePlayer(
-        playerUrl: String,
-        referer: String,
-        subtitleCallback: (SubtitleFile) -> Unit,
-        callback: (ExtractorLink) -> Unit,
-        serverName: String = name
-    ): Boolean {
+    private suspend fun warmPlayerHost(playerUrl: String, referer: String) {
+        val probe = fetchDocument(playerUrl, referer)
+        if (probe == null || !isCloudflareChallenge(probe)) return
         try {
-            if (loadExtractor(playerUrl, referer, subtitleCallback, callback)) return true
+            WebViewResolver(
+                interceptUrl = Regex(".^"),
+                additionalUrls = listOf(Regex(".")),
+                userAgent = null,
+                useOkhttp = false,
+                timeout = PLAYER_VIEW_TIMEOUT_MS
+            ).resolveUsingWebView(playerUrl, referer = referer)
         } catch (_: Throwable) {
         }
-        if (resolveWithApi(playerUrl, referer, subtitleCallback, callback, serverName)) return true
-        return resolveWithWebView(playerUrl, referer, callback, serverName)
-    }
-
-    /** Players like vidara.so answer POST /api/stream with the m3u8. */
-    private suspend fun resolveWithApi(
-        playerUrl: String,
-        referer: String,
-        subtitleCallback: (SubtitleFile) -> Unit,
-        callback: (ExtractorLink) -> Unit,
-        serverName: String
-    ): Boolean {
-        val uri = try {
-            URI(playerUrl)
-        } catch (_: Throwable) {
-            null
-        } ?: return false
-        val filecode = (uri.rawPath ?: "").trimEnd('/').substringAfterLast('/').trim()
-        if (filecode.isEmpty()) return false
-
-        val body = try {
-            withTimeoutOrNull(REQUEST_TIMEOUT_MS) {
-                app.post(
-                    "${uri.scheme}://${uri.host}/api/stream",
-                    json = mapOf("filecode" to filecode, "device" to "web"),
-                    referer = playerUrl,
-                    headers = mapOf("User-Agent" to USER_AGENT, "Accept" to "application/json")
-                ).text
-            }
-        } catch (_: Throwable) {
-            null
-        }
-        val json = try {
-            body?.let { JSONObject(it) }
-        } catch (_: Throwable) {
-            null
-        }
-        val stream = json?.optString("streaming_url")?.trim()
-        if (stream.isNullOrBlank() || !stream.startsWith("http")) return false
-
-        json.optJSONArray("subtitles")?.let { subtitles ->
-            for (i in 0 until subtitles.length()) {
-                val subtitle = subtitles.optJSONObject(i) ?: continue
-                val file = subtitle.optString("file_path")
-                if (!file.startsWith("http")) continue
-                val language = subtitle.optString("language").ifBlank { "العربية" }
-                subtitleCallback.invoke(newSubtitleFile(language, file))
-            }
-        }
-        return emitStream(stream, serverName, referer, callback)
     }
 
     private suspend fun resolveWithWebView(
         playerUrl: String,
         referer: String,
-        callback: (ExtractorLink) -> Unit,
-        serverName: String
-    ): Boolean = try {
-        val resolver = WebViewResolver(
-            interceptUrl = Regex("""\.m3u8|\.mp4"""),
-            userAgent = USER_AGENT,
-            useOkhttp = false,
-            timeout = REQUEST_TIMEOUT_MS + 10_000L,
-            script = """
-                (function() {
-                    try {
-                        ['.jw-icon-display','.play-button','.btn-play','.vjs-big-play-button','.pd-play']
-                            .forEach(function(s){var e=document.querySelector(s);if(e){try{e.click();}catch(_){}}});
-                        var v=document.querySelector('video');if(v){try{v.play();}catch(_){}}
-                    } catch(_) {}
-                })();
-            """.trimIndent()
-        )
-        val videoUrl = resolver.resolveUsingWebView(playerUrl, referer = referer)
-            .first?.url?.toString()
-
-        when {
-            videoUrl.isNullOrBlank() -> false
-            videoUrl.contains(".m3u8", ignoreCase = true) ->
-                emitStream(videoUrl, serverName, referer, callback)
-            videoUrl.contains(".mp4", ignoreCase = true) -> {
-                callback.invoke(
-                    newExtractorLink(serverName, serverName, videoUrl, ExtractorLinkType.VIDEO) {
-                        this.referer = referer
-                        this.quality = Qualities.Unknown.value
-                    }
-                )
-                true
-            }
-            else -> false
-        }
-    } catch (_: Throwable) {
-        false
-    }
-
-    private suspend fun emitStream(
-        stream: String,
-        serverName: String,
-        referer: String,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val links = try {
-            M3u8Helper.generateM3u8(serverName, stream, referer)
-        } catch (_: Throwable) {
-            emptyList()
-        }
-        if (links.isNotEmpty()) {
-            links.forEach(callback)
-            return true
-        }
-        callback.invoke(
-            newExtractorLink(serverName, serverName, stream, ExtractorLinkType.M3U8) {
-                this.referer = referer
-                this.quality = Qualities.Unknown.value
+        return try {
+            warmPlayerHost(playerUrl, referer)
+
+            val resolver = WebViewResolver(
+                interceptUrl = Regex("""\.m3u8|\.mp4"""),
+                userAgent = null,
+                // OkHttp breaks Cloudflare's cookie handling inside the WebView.
+                useOkhttp = false,
+                timeout = PLAYER_VIEW_TIMEOUT_MS,
+                script = """
+                    (function() {
+                        try {
+                            ['.jw-icon-display','.play-button','.btn-play','.vjs-big-play-button','.pd-play']
+                                .forEach(function(s){var e=document.querySelector(s);if(e){try{e.click();}catch(_){}}});
+                            var v=document.querySelector('video');if(v){try{v.play();}catch(_){}}
+                        } catch(_) {}
+                    })();
+                """.trimIndent()
+            )
+            val videoUrl = resolver.resolveUsingWebView(
+                requestCreator(
+                    "GET", playerUrl,
+                    headers = mapOf("User-Agent" to USER_AGENT, "Referer" to referer)
+                )
+            ).first?.url?.toString()
+
+            when {
+                videoUrl.isNullOrBlank() -> false
+                videoUrl.contains(".m3u8", ignoreCase = true) -> {
+                    M3u8Helper.generateM3u8(name, videoUrl, referer = mainUrl).forEach(callback)
+                    true
+                }
+                videoUrl.contains(".mp4", ignoreCase = true) -> {
+                    callback.invoke(
+                        newExtractorLink(name, "$name MP4", videoUrl, ExtractorLinkType.VIDEO) {
+                            this.referer = mainUrl
+                            this.quality = Qualities.Unknown.value
+                        }
+                    )
+                    true
+                }
+                else -> false
             }
-        )
-        return true
+        } catch (_: Exception) {
+            false
+        }
     }
 }
