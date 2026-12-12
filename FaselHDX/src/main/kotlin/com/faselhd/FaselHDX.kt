@@ -337,7 +337,7 @@ class FaselHDX : MainAPI() {
         return parseMirror(doc, pageUrl)
     }
 
-    private fun parseCc(doc: Document, url: String): LoadResponse? {
+    private suspend fun parseCc(doc: Document, url: String): LoadResponse? {
         val title = doc.selectFirst(".singleInfo .title, .singleInfo h1, div.title")
             ?.ownText()?.trim()?.takeIf { it.isNotEmpty() }
             ?: doc.selectFirst("title")?.text()
@@ -399,7 +399,7 @@ class FaselHDX : MainAPI() {
         return found to href
     }
 
-    private fun parseMirror(doc: Document, url: String): LoadResponse? {
+    private suspend fun parseMirror(doc: Document, url: String): LoadResponse? {
         val title = doc.selectFirst("h1")?.text()?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         val poster = doc.selectFirst("meta[property=og:image]")?.attr("content")?.trim()
         val desc = doc.selectFirst("meta[name=description]")?.attr("content")?.trim()
