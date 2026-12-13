@@ -66,7 +66,7 @@ class FaselHDX : MainAPI() {
 
     companion object {
         private const val HTTP_TIMEOUT_MS = 15_000L      // cheap plain request
-        private const val WEB_TIMEOUT_MS = 35_000L       // hidden WebView page
+        private const val WEB_TIMEOUT_MS = 50_000L       // hidden WebView page, slow TV boxes need time
         private const val PLAYER_VIEW_TIMEOUT_MS = 25_000L
         private const val HTML_TTL_MS = 5 * 60 * 1000L
 
@@ -340,12 +340,34 @@ class FaselHDX : MainAPI() {
  * Cloudflare gives a clearance cookie to the browser that solved the
  * challenge, so keeping one WebView keeps that clearance: later pages load
  * directly. The WebView and all its calls stay on the main thread.
+ *
+ * Images, fonts and media are blocked because only the DOM is needed. This
+ * keeps the page small and fast on low-power Android TV boxes, where a full
+ * page can take longer than the timeout and never finish.
  */
 internal object SiteWeb {
     private val mutex = Mutex()
 
     @Volatile private var view: WebView? = null
     @Volatile var userAgent: String = ""
+
+    // Only the page structure matters, so heavy resources are not downloaded.
+    private val BLOCKED_RESOURCES = listOf(
+        ".jpg", ".jpeg", ".png", ".webp", ".gif", ".svg", ".ico",
+        ".woff", ".woff2", ".ttf", ".css",
+        ".mp4", ".webm", ".m3u8", ".ts"
+    )
+
+    private val CHALLENGE_TITLES = listOf(
+        "just a moment", "attention required", "checking your browser",
+        "please wait", "ddos protection"
+    )
+
+    // Class names that exist on real faselhd.cc pages and never on a challenge page.
+    private val PAGE_MARKERS = listOf(
+        "postDiv", "blockMovie", "singleInfo", "singleDesc",
+        "singleList", "epAll", "tabs-ul"
+    )
 
     suspend fun load(
         context: Context,
@@ -373,14 +395,34 @@ internal object SiteWeb {
         }
 
         val failed = CompletableDeferred<Unit>()
+        val firstPageDone = java.util.concurrent.atomic.AtomicBoolean(false)
         webView.webViewClient = object : WebViewClient() {
+            override fun onPageFinished(v: WebView, u: String) {
+                firstPageDone.set(true)
+            }
+
             override fun onReceivedError(
                 v: WebView,
                 request: WebResourceRequest,
                 error: WebResourceError
             ) {
                 // Only a main frame error means the page itself failed.
-                if (request.isForMainFrame) failed.complete(Unit)
+                if (request.isForMainFrame && !firstPageDone.get()) failed.complete(Unit)
+            }
+
+            override fun shouldInterceptRequest(
+                v: WebView,
+                request: WebResourceRequest
+            ): android.webkit.WebResourceResponse? {
+                val target = request.url?.toString()?.lowercase() ?: return null
+                // Cloudflare's own scripts must always load.
+                if (target.contains("/cdn-cgi/")) return null
+                if (BLOCKED_RESOURCES.any { target.contains(it) }) {
+                    return android.webkit.WebResourceResponse(
+                        "text/plain", "utf-8", java.io.ByteArrayInputStream(ByteArray(0))
+                    )
+                }
+                return null
             }
         }
 
@@ -408,7 +450,7 @@ internal object SiteWeb {
                 return html
             }
             if (failed.isCompleted) return null
-            delay(700)
+            delay(500)
         }
         return null
     }
@@ -423,6 +465,14 @@ internal object SiteWeb {
             mediaPlaybackRequiresUserGesture = false
             cacheMode = WebSettings.LOAD_DEFAULT
             mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            // The desktop page keeps the same cards and is the one Cloudflare expects.
+            useWideViewPort = true
+            loadWithOverviewMode = true
+            try {
+                @Suppress("DEPRECATION", "UNUSED_EXPRESSION")
+                this.blockNetworkImage = true
+            } catch (_: Throwable) {
+            }
         }
         try {
             CookieManager.getInstance().setAcceptCookie(true)
@@ -432,17 +482,22 @@ internal object SiteWeb {
         return webView
     }
 
-    /** The finished page HTML, or null while the challenge/loading page is up. */
+    /**
+     * The finished page HTML, or null while the challenge/loading page is up.
+     * The JS callback is time-boxed because some TV WebViews never answer it.
+     */
     private suspend fun readHtml(webView: WebView): String? =
-        suspendCancellableCoroutine { cont ->
-            try {
-                webView.evaluateJavascript(
-                    "(function(){try{return document.documentElement.outerHTML||''}catch(e){return ''}})()"
-                ) { value ->
-                    cont.resume(unquote(value))
+        withTimeoutOrNull(3000) {
+            suspendCancellableCoroutine { cont ->
+                try {
+                    webView.evaluateJavascript(
+                        "(function(){try{return document.documentElement.outerHTML||''}catch(e){return ''}})()"
+                    ) { value ->
+                        cont.resume(unquote(value))
+                    }
+                } catch (_: Throwable) {
+                    cont.resume(null)
                 }
-            } catch (_: Throwable) {
-                cont.resume(null)
             }
         }
 
@@ -455,11 +510,19 @@ internal object SiteWeb {
         }
     }
 
+    /**
+     * True only for a real faselhd.cc page.
+     *
+     * Cloudflare adds its challenge script to normal pages on some devices, so
+     * a check on "challenge-platform" rejects good pages on Android TV. The
+     * check is made on the page content instead: a real page has the site's
+     * cards, a challenge page has none of them.
+     */
     private fun looksLikePage(html: String?): Boolean {
-        if (html == null || html.length < 2000) return false
+        if (html == null || html.length < 800) return false
         if (!html.contains("<body", ignoreCase = true)) return false
-        return !html.contains("Just a moment", ignoreCase = true) &&
-                !html.contains("challenge-platform", ignoreCase = true) &&
-                !html.contains("cf_chl", ignoreCase = true)
+        val lower = html.lowercase()
+        if (CHALLENGE_TITLES.any { lower.contains(it) }) return false
+        return PAGE_MARKERS.any { html.contains(it) }
     }
 }
