@@ -132,16 +132,22 @@ class FaselHDX : MainAPI() {
     }
 
     /** HTML of [url], or null when the page could not be read. */
-    private suspend fun webHtml(url: String, referer: String? = null): String? {
-        val cached = htmlCache[url]
-        if (cached != null && System.currentTimeMillis() - cached.first < HTML_TTL_MS) {
-            return cached.second
+    private suspend fun webHtml(
+        url: String,
+        referer: String? = null,
+        postBody: String? = null
+    ): String? {
+        if (postBody == null) {
+            val cached = htmlCache[url]
+            if (cached != null && System.currentTimeMillis() - cached.first < HTML_TTL_MS) {
+                return cached.second
+            }
         }
         val context = FaselHDXPlugin.appContext ?: return null
         return try {
-            SiteWeb.load(context, url, referer, WEB_TIMEOUT_MS)?.also { html ->
+            SiteWeb.load(context, url, referer, WEB_TIMEOUT_MS, postBody)?.also { html ->
                 cfUserAgent = SiteWeb.userAgent.ifBlank { cfUserAgent }
-                htmlCache[url] = System.currentTimeMillis() to html
+                if (postBody == null) htmlCache[url] = System.currentTimeMillis() to html
             }
         } catch (_: Throwable) {
             null
@@ -179,8 +185,8 @@ class FaselHDX : MainAPI() {
             ?: return null
         // The site puts its own promo card first; it is not a title.
         if (href.contains("faselplus", ignoreCase = true)) return null
-        val title = selectFirst("div.h1, div.h5, .h1, .h5")?.text()?.trim()
-            ?.takeIf { it.isNotEmpty() } ?: return null
+        val title = clean(selectFirst("div.h1, div.h5, .h1, .h5")?.text())
+            .takeIf { it.isNotEmpty() } ?: return null
         val img = selectFirst("div.imgdiv-class img") ?: selectFirst("img")
         var posterUrl = img?.attr("data-src")?.trim().orEmpty().ifEmpty { img?.attr("src") }
         if (!posterUrl.isNullOrEmpty() && posterUrl.startsWith("//"))
@@ -196,13 +202,61 @@ class FaselHDX : MainAPI() {
     // Search – the normal /?s= result page
     // ──────────────────────────────────────────────────────────────────────────
     override suspend fun search(query: String): List<SearchResponse> {
-        val encoded = try {
-            URLEncoder.encode(query, "UTF-8")
+        // The site's own search (the AJAX endpoint the header search box uses)
+        // finds more titles than the /?s= page, which returns a short excerpt.
+        val ajaxUrl = "$mainUrl/wp-admin/admin-ajax.php"
+        val body = "action=dtc_live&trsearch=" + urlEncode(query)
+        val ajaxHeaders = mapOf(
+            "Content-Type" to "application/x-www-form-urlencoded; charset=UTF-8",
+            "X-Requested-With" to "XMLHttpRequest"
+        )
+
+        // Fast path: a plain request works once the device holds a clearance cookie.
+        val plain = try {
+            withTimeoutOrNull(HTTP_TIMEOUT_MS) {
+                app.post(
+                    ajaxUrl,
+                    data = mapOf("action" to "dtc_live", "trsearch" to query),
+                    referer = mainUrl,
+                    headers = headers(ajaxUrl, ajaxHeaders)
+                ).document
+            }
         } catch (_: Throwable) {
-            query
+            null
         }
-        val doc = getDocument("$mainUrl/?s=$encoded") ?: return emptyList()
+        plain?.select("div.postDiv")?.mapNotNull { it.toSearchResult() }
+            ?.takeIf { it.isNotEmpty() }?.let { return it }
+
+        // Same endpoint, but sent from inside the hidden browser page.
+        val ajaxHtml = try {
+            webHtml(ajaxUrl, mainUrl, body)
+        } catch (_: Throwable) {
+            null
+        }
+        if (!ajaxHtml.isNullOrBlank()) {
+            val hits = Jsoup.parse(ajaxHtml, mainUrl)
+                .select("div.postDiv").mapNotNull { it.toSearchResult() }
+            if (hits.isNotEmpty()) return hits
+        }
+
+        // Last resort: the normal /?s= result page.
+        val doc = getDocument("$mainUrl/?s=${urlEncode(query)}") ?: return emptyList()
         return doc.select("div.postDiv, div.blockMovie").mapNotNull { it.toSearchResult() }
+    }
+
+    private fun urlEncode(value: String): String = try {
+        URLEncoder.encode(value, "UTF-8")
+    } catch (_: Throwable) {
+        value
+    }
+
+    /** Removes the invisible direction marks some titles carry. */
+    private fun clean(text: String?): String {
+        if (text.isNullOrEmpty()) return ""
+        return text.replace(
+            Regex("[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]"),
+            ""
+        ).trim()
     }
 
     // ──────────────────────────────────────────────────────────────────────────
@@ -210,12 +264,13 @@ class FaselHDX : MainAPI() {
     // ──────────────────────────────────────────────────────────────────────────
     override suspend fun load(url: String): LoadResponse? {
         val doc = getDocument(url) ?: return null
-        val title = doc.selectFirst(".singleInfo .title, .singleInfo h1, div.title")
-            ?.ownText()?.trim()?.takeIf { it.isNotEmpty() }
-            ?: doc.selectFirst("title")?.text()
-                ?.replace(" - فاصل إعلاني FaselHD", "")
-                ?.replace(" - فاصل إعلاني", "")
-                ?.trim() ?: ""
+        val title = clean(doc.selectFirst(".singleInfo .title, .singleInfo h1, div.title")?.ownText())
+            .takeIf { it.isNotEmpty() }
+            ?: clean(
+                doc.selectFirst("title")?.text()
+                    ?.replace(" - فاصل إعلاني FaselHD", "")
+                    ?.replace(" - فاصل إعلاني", "")
+            )
         val poster = doc.selectFirst("div.posterImg img")?.attr("src")?.trim()
         val desc   = doc.selectFirst("div.singleDesc p")?.text()
         val infoRows = doc.select("div#singleList div[class*=col-]")
@@ -225,7 +280,7 @@ class FaselHDX : MainAPI() {
             ?.text()?.substringAfter(":")?.trim()?.filter(Char::isDigit)?.toIntOrNull()
         val episodes = doc.select("div#epAll a").mapNotNull { el ->
             val epUrl = el.attr("href").trim().ifEmpty { return@mapNotNull null }
-            val epTitle = el.text().trim()
+            val epTitle = clean(el.text()).ifEmpty { "حلقة" }
             val epNum = Regex("""الحلقة\s*(\d+)""").find(epTitle)
                 ?.groupValues?.get(1)?.toIntOrNull()
             newEpisode(epUrl) { name = epTitle; episode = epNum }
@@ -351,6 +406,24 @@ internal object SiteWeb {
     @Volatile private var view: WebView? = null
     @Volatile var userAgent: String = ""
 
+    /** True once one faselhd.cc page is open, so later pages can be fetched in it. */
+    @Volatile private var anchorReady = false
+
+    private const val ANCHOR_URL = "https://www.faselhd.cc/"
+    private const val BRIDGE_NAME = "CSFetch"
+
+    /** Receives the text of an XHR started inside the open page. */
+    private class Bridge {
+        @Volatile var result: CompletableDeferred<String>? = null
+
+        @android.webkit.JavascriptInterface
+        fun deliver(value: String?) {
+            result?.complete(value.orEmpty())
+        }
+    }
+
+    private val bridge = Bridge()
+
     // Only the page structure matters, so heavy resources are not downloaded.
     private val BLOCKED_RESOURCES = listOf(
         ".jpg", ".jpeg", ".png", ".webp", ".gif", ".svg", ".ico",
@@ -369,14 +442,19 @@ internal object SiteWeb {
         "singleList", "epAll", "tabs-ul"
     )
 
+    /**
+     * HTML of [url]. With [postBody] the URL is called as a POST and the
+     * response text is returned (the site's AJAX search).
+     */
     suspend fun load(
         context: Context,
         url: String,
         referer: String?,
-        timeoutMs: Long
+        timeoutMs: Long,
+        postBody: String? = null
     ): String? = mutex.withLock {
         try {
-            withContext(Dispatchers.Main) { loadOnMain(context, url, referer, timeoutMs) }
+            withContext(Dispatchers.Main) { loadOnMain(context, url, referer, timeoutMs, postBody) }
         } catch (_: Throwable) {
             null
         }
@@ -386,13 +464,85 @@ internal object SiteWeb {
         context: Context,
         url: String,
         referer: String?,
-        timeoutMs: Long
+        timeoutMs: Long,
+        postBody: String?
     ): String? {
         val webView = try {
             view ?: create(context).also { view = it }
         } catch (_: Throwable) {
             return null
         }
+
+        // A POST has no page to show, so it needs one open page first.
+        if (postBody != null) {
+            if (!anchorReady && openAnchor(webView) == null) return null
+            return xhr(webView, url, postBody, referer, minOf(timeoutMs, XHR_TIMEOUT_MS))
+        }
+
+        // Every later page comes out of the open page: no new page load, so a
+        // slow TV box does not have to render ten pages for the home screen.
+        if (anchorReady) {
+            val html = xhr(webView, url, null, referer, minOf(timeoutMs, XHR_TIMEOUT_MS))
+            if (looksLikePage(html)) return html
+        }
+
+        return navigateAndRead(webView, url, referer, timeoutMs)?.also { anchorReady = true }
+    }
+
+    private suspend fun openAnchor(webView: WebView): String? =
+        navigateAndRead(webView, ANCHOR_URL, null, WEB_NAV_TIMEOUT_MS)?.also { anchorReady = true }
+
+    /**
+     * Runs an XHR on the open page and returns its text.
+     * XHR is used instead of fetch because old TV WebViews have no fetch.
+     */
+    private suspend fun xhr(
+        webView: WebView,
+        url: String,
+        postBody: String?,
+        referer: String?,
+        timeoutMs: Long
+    ): String? {
+        val result = CompletableDeferred<String>()
+        bridge.result = result
+        val method = if (postBody == null) "GET" else "POST"
+        val script = buildString {
+            append("(function(){try{var x=new XMLHttpRequest();x.open('")
+            append(method)
+            append("',")
+            append(org.json.JSONObject.quote(url))
+            append(",true);x.withCredentials=true;x.setRequestHeader('X-Requested-With','XMLHttpRequest');")
+            if (postBody != null) {
+                append("x.setRequestHeader('Content-Type','application/x-www-form-urlencoded; charset=UTF-8');")
+            }
+            if (!referer.isNullOrBlank()) {
+                append("try{x.setRequestHeader('Referer',")
+                append(org.json.JSONObject.quote(referer))
+                append(")}catch(_){};")
+            }
+            append("x.onload=function(){var t=(x.status>=200&&x.status<400)?(x.responseText||''):'';")
+            append(BRIDGE_NAME).append(".deliver(t)};")
+            append("x.onerror=function(){").append(BRIDGE_NAME).append(".deliver('')};")
+            append("x.send(")
+            if (postBody == null) append("null") else append(org.json.JSONObject.quote(postBody))
+            append(");}catch(e){").append(BRIDGE_NAME).append(".deliver('')}})();")
+        }
+        try {
+            webView.evaluateJavascript(script, null)
+        } catch (_: Throwable) {
+            return null
+        }
+        val text = withTimeoutOrNull(timeoutMs) { result.await() }
+        return text?.takeIf { it.isNotBlank() }
+    }
+
+    /** Loads [url] as a page and returns the finished HTML. */
+    private suspend fun navigateAndRead(
+        webView: WebView,
+        url: String,
+        referer: String?,
+        timeoutMs: Long
+    ): String? {
 
         val failed = CompletableDeferred<Unit>()
         val firstPageDone = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -455,9 +605,16 @@ internal object SiteWeb {
         return null
     }
 
+    private const val XHR_TIMEOUT_MS = 20_000L
+    private const val WEB_NAV_TIMEOUT_MS = 45_000L
+
     @SuppressLint("SetJavaScriptEnabled")
     private fun create(context: Context): WebView {
         val webView = WebView(context)
+        try {
+            webView.addJavascriptInterface(bridge, BRIDGE_NAME)
+        } catch (_: Throwable) {
+        }
         webView.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true

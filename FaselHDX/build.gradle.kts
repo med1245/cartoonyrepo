@@ -1,4 +1,4 @@
-version = 37
+version = 38
 
 cloudstream {
     description = "Arabic movies, series, anime and dramas from FaselHD (faselhd.cc)"
