@@ -233,11 +233,14 @@ class Topcima : MainAPI() {
             val actors =
                 document.select(".RightTaxContent li.actor a").map { Actor(it.text(), it.attr("abs:href")) }
 
-            val isTvSeries = document.selectFirst("section.tabs, section.allseasonss") != null
+            // Movie pages also have section.tabs ("افلام السلسلة") and an .allepcont block with related movies.
+            // A page is a real series/season/episode page only when it has a seasons list or an episode list.
+            val seasonsElements = document.select("section.allseasonss .Small--Box.Season a")
+            val episodeElements = document.select(".allepcont .row > a")
+            val isTvSeries = seasonsElements.isNotEmpty() || episodeElements.isNotEmpty()
 
             if (isTvSeries) {
                 var episodes = emptyList<Episode>()
-                val seasonsElements = document.select("section.allseasonss .Small--Box.Season a")
                 if (seasonsElements.isNotEmpty()) {
                     episodes = seasonsElements.amap { seasonLink ->
                         val seasonUrl = seasonLink.attr("abs:href").ifBlank { seasonLink.attr("href") }
@@ -276,7 +279,7 @@ class Topcima : MainAPI() {
                     val seasonNumFromTitle = title.let {
                         Regex("""الموسم (\d+)""").find(it)?.groupValues?.get(1)?.toIntOrNull()
                     } ?: 1
-                    episodes = document.select(".allepcont .row > a").map { ep ->
+                    episodes = episodeElements.map { ep ->
                         val epUrl = ep.attr("abs:href").ifBlank { ep.attr("href") }
                         val data = "$epUrl/watch/||$epUrl/download/"
                         val epTitle = ep.selectFirst("h2")?.text()?.trim()
