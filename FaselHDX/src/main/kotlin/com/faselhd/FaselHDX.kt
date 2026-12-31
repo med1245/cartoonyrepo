@@ -409,20 +409,13 @@ internal object SiteWeb {
     /** True once one faselhd.cc page is open, so later pages can be fetched in it. */
     @Volatile private var anchorReady = false
 
+    /**
+     * Null until the first in-page XHR is tested. False when the WebView cannot
+     * run the XHR (then later pages load as normal pages, like v37).
+     */
+    @Volatile private var xhrWorks: Boolean? = null
+
     private const val ANCHOR_URL = "https://www.faselhd.cc/"
-    private const val BRIDGE_NAME = "CSFetch"
-
-    /** Receives the text of an XHR started inside the open page. */
-    private class Bridge {
-        @Volatile var result: CompletableDeferred<String>? = null
-
-        @android.webkit.JavascriptInterface
-        fun deliver(value: String?) {
-            result?.complete(value.orEmpty())
-        }
-    }
-
-    private val bridge = Bridge()
 
     // Only the page structure matters, so heavy resources are not downloaded.
     private val BLOCKED_RESOURCES = listOf(
@@ -481,9 +474,14 @@ internal object SiteWeb {
 
         // Every later page comes out of the open page: no new page load, so a
         // slow TV box does not have to render ten pages for the home screen.
-        if (anchorReady) {
+        if (anchorReady && xhrWorks != false) {
             val html = xhr(webView, url, null, referer, minOf(timeoutMs, XHR_TIMEOUT_MS))
-            if (looksLikePage(html)) return html
+            if (looksLikePage(html)) {
+                xhrWorks = true
+                return html
+            }
+            // XHR did not give a page: go back to loading the page itself.
+            xhrWorks = false
         }
 
         return navigateAndRead(webView, url, referer, timeoutMs)?.also { anchorReady = true }
@@ -495,6 +493,8 @@ internal object SiteWeb {
     /**
      * Runs an XHR on the open page and returns its text.
      * XHR is used instead of fetch because old TV WebViews have no fetch.
+     * The reply is read back by polling with evaluateJavascript, the same
+     * call that reads the page HTML, so no JavaScript bridge is needed.
      */
     private suspend fun xhr(
         webView: WebView,
@@ -503,37 +503,42 @@ internal object SiteWeb {
         referer: String?,
         timeoutMs: Long
     ): String? {
-        val result = CompletableDeferred<String>()
-        bridge.result = result
+        val token = "q" + System.nanoTime().toString()
+        val qToken = org.json.JSONObject.quote(token)
         val method = if (postBody == null) "GET" else "POST"
         val script = buildString {
-            append("(function(){try{var x=new XMLHttpRequest();x.open('")
-            append(method)
-            append("',")
-            append(org.json.JSONObject.quote(url))
-            append(",true);x.withCredentials=true;x.setRequestHeader('X-Requested-With','XMLHttpRequest');")
+            append("(function(){var s=window.__csX=window.__csX||{};s[")
+            append(qToken).append("]={d:false,t:''};")
+            append("try{var x=new XMLHttpRequest();x.open(")
+            append(org.json.JSONObject.quote(method)).append(",")
+            append(org.json.JSONObject.quote(url)).append(",true);")
+            append("x.withCredentials=true;")
+            append("x.setRequestHeader('X-Requested-With','XMLHttpRequest');")
             if (postBody != null) {
                 append("x.setRequestHeader('Content-Type','application/x-www-form-urlencoded; charset=UTF-8');")
             }
-            if (!referer.isNullOrBlank()) {
-                append("try{x.setRequestHeader('Referer',")
-                append(org.json.JSONObject.quote(referer))
-                append(")}catch(_){};")
-            }
-            append("x.onload=function(){var t=(x.status>=200&&x.status<400)?(x.responseText||''):'';")
-            append(BRIDGE_NAME).append(".deliver(t)};")
-            append("x.onerror=function(){").append(BRIDGE_NAME).append(".deliver('')};")
+            append("x.onload=function(){var ok=(x.status>=200&&x.status<400);s[")
+            append(qToken).append("]={d:true,t:ok?(x.responseText||''):''};};")
+            append("x.onerror=function(){s[").append(qToken).append("]={d:true,t:''};};")
             append("x.send(")
-            if (postBody == null) append("null") else append(org.json.JSONObject.quote(postBody))
-            append(");}catch(e){").append(BRIDGE_NAME).append(".deliver('')}})();")
+            append(if (postBody == null) "null" else org.json.JSONObject.quote(postBody))
+            append(");}catch(e){s[").append(qToken).append("]={d:true,t:''};}}})();")
         }
         try {
             webView.evaluateJavascript(script, null)
         } catch (_: Throwable) {
             return null
         }
-        val text = withTimeoutOrNull(timeoutMs) { result.await() }
-        return text?.takeIf { it.isNotBlank() }
+        val poll = "(function(){try{var s=window.__csX;if(!s)return null;" +
+                "var q=s[$qToken];if(!q||!q.d)return null;" +
+                "var r=q.t||'';q.d=false;q.t='';return r;}catch(e){return null}})()"
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            val value = evalJs(webView, poll)
+            if (value != null) return value.takeIf { it.isNotBlank() }
+            delay(250)
+        }
+        return null
     }
 
     /** Loads [url] as a page and returns the finished HTML. */
@@ -605,16 +610,12 @@ internal object SiteWeb {
         return null
     }
 
-    private const val XHR_TIMEOUT_MS = 20_000L
+    private const val XHR_TIMEOUT_MS = 12_000L
     private const val WEB_NAV_TIMEOUT_MS = 45_000L
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun create(context: Context): WebView {
         val webView = WebView(context)
-        try {
-            webView.addJavascriptInterface(bridge, BRIDGE_NAME)
-        } catch (_: Throwable) {
-        }
         webView.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
@@ -640,16 +641,14 @@ internal object SiteWeb {
     }
 
     /**
-     * The finished page HTML, or null while the challenge/loading page is up.
+     * Runs a JS expression and returns its string result.
      * The JS callback is time-boxed because some TV WebViews never answer it.
      */
-    private suspend fun readHtml(webView: WebView): String? =
+    private suspend fun evalJs(webView: WebView, script: String): String? =
         withTimeoutOrNull(3000) {
             suspendCancellableCoroutine { cont ->
                 try {
-                    webView.evaluateJavascript(
-                        "(function(){try{return document.documentElement.outerHTML||''}catch(e){return ''}})()"
-                    ) { value ->
+                    webView.evaluateJavascript(script) { value ->
                         cont.resume(unquote(value))
                     }
                 } catch (_: Throwable) {
@@ -657,6 +656,15 @@ internal object SiteWeb {
                 }
             }
         }
+
+    /**
+     * The finished page HTML, or null while the challenge/loading page is up.
+     */
+    private suspend fun readHtml(webView: WebView): String? =
+        evalJs(
+            webView,
+            "(function(){try{return document.documentElement.outerHTML||''}catch(e){return ''}})()"
+        )
 
     private fun unquote(value: String?): String? {
         if (value.isNullOrBlank() || value == "null") return null
