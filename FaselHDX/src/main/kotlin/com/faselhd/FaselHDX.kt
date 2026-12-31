@@ -644,6 +644,12 @@ internal object SiteWeb {
         return null
     }
 
+    /** Same page URL, ignoring a trailing slash. */
+    private fun sameUrl(a: String?, b: String): Boolean {
+        if (a.isNullOrBlank()) return false
+        return a.trimEnd('/').equals(b.trimEnd('/'), ignoreCase = true)
+    }
+
     /** Loads [url] as a page and returns the finished HTML. */
     private suspend fun navigateAndRead(
         webView: WebView,
@@ -654,9 +660,22 @@ internal object SiteWeb {
 
         val failed = CompletableDeferred<Unit>()
         val firstPageDone = java.util.concurrent.atomic.AtomicBoolean(false)
+        val pageStarted = java.util.concurrent.atomic.AtomicBoolean(false)
+        val oldUrl = try {
+            webView.url
+        } catch (_: Throwable) {
+            null
+        }
         webView.webViewClient = object : WebViewClient() {
+            override fun onPageStarted(v: WebView, u: String?, favicon: android.graphics.Bitmap?) {
+                if (sameUrl(u, url)) pageStarted.set(true)
+            }
+
             override fun onPageFinished(v: WebView, u: String) {
-                firstPageDone.set(true)
+                // A finish event for the page that was open before must not count.
+                if (pageStarted.get() || sameUrl(u, url) || (oldUrl != null && !sameUrl(u, oldUrl))) {
+                    firstPageDone.set(true)
+                }
             }
 
             override fun onReceivedError(
@@ -679,18 +698,33 @@ internal object SiteWeb {
 
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
-            val html = readHtml(webView)
-            if (looksLikePage(html)) {
-                userAgent = try {
-                    webView.settings.userAgentString.orEmpty()
+            // Wait for the new page to finish loading. Reading before that gives
+            // the previous page, which made every home section show the same items.
+            if (firstPageDone.get()) {
+                val current = try {
+                    webView.url
                 } catch (_: Throwable) {
-                    ""
+                    null
                 }
-                try {
-                    CookieManager.getInstance().flush()
-                } catch (_: Throwable) {
+                // Accept a redirect (Cloudflare may send the browser elsewhere),
+                // but never the old page.
+                val movedOn = current == null || sameUrl(current, url) ||
+                        oldUrl == null || !sameUrl(current, oldUrl)
+                if (movedOn) {
+                    val html = readHtml(webView)
+                    if (looksLikePage(html)) {
+                        userAgent = try {
+                            webView.settings.userAgentString.orEmpty()
+                        } catch (_: Throwable) {
+                            ""
+                        }
+                        try {
+                            CookieManager.getInstance().flush()
+                        } catch (_: Throwable) {
+                        }
+                        return html
+                    }
                 }
-                return html
             }
             if (failed.isCompleted) return null
             delay(500)
