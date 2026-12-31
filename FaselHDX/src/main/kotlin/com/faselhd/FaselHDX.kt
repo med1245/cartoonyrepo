@@ -44,8 +44,11 @@ import kotlin.coroutines.resume
  *     CloudStream asks for all home sections at once and a WebView must be
  *     used on the main thread.
  *
- * Player links still use a WebView that catches the .m3u8 request, because the
- * player builds its stream URL in obfuscated JavaScript.
+ * Player links: the player page has the stream URLs (master + each quality) in
+ * its HTML. It is read through the same hidden WebView, and each URL is given
+ * to the player with the same headers the site's own player sends (browser
+ * User-Agent, Referer and Origin). A WebView that catches the .m3u8 request is
+ * kept as a fallback when the page has no stream URL in its HTML.
  */
 class FaselHDX : MainAPI() {
     override var mainUrl = "https://www.faselhd.cc"
@@ -69,6 +72,8 @@ class FaselHDX : MainAPI() {
         private const val WEB_TIMEOUT_MS = 50_000L       // hidden WebView page, slow TV boxes need time
         private const val PLAYER_VIEW_TIMEOUT_MS = 25_000L
         private const val HTML_TTL_MS = 5 * 60 * 1000L
+        private const val STREAM_REFERER = "https://www.faselhd.cc/"
+        private const val STREAM_ORIGIN = "https://www.faselhd.cc"
 
         // Home sections, detail pages and recommendations repeat URLs.
         private val htmlCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, String>>()
@@ -135,9 +140,10 @@ class FaselHDX : MainAPI() {
     private suspend fun webHtml(
         url: String,
         referer: String? = null,
-        postBody: String? = null
+        postBody: String? = null,
+        useCache: Boolean = true
     ): String? {
-        if (postBody == null) {
+        if (postBody == null && useCache) {
             val cached = htmlCache[url]
             if (cached != null && System.currentTimeMillis() - cached.first < HTML_TTL_MS) {
                 return cached.second
@@ -147,7 +153,7 @@ class FaselHDX : MainAPI() {
         return try {
             SiteWeb.load(context, url, referer, WEB_TIMEOUT_MS, postBody)?.also { html ->
                 cfUserAgent = SiteWeb.userAgent.ifBlank { cfUserAgent }
-                if (postBody == null) htmlCache[url] = System.currentTimeMillis() to html
+                if (postBody == null && useCache) htmlCache[url] = System.currentTimeMillis() to html
             }
         } catch (_: Throwable) {
             null
@@ -157,13 +163,18 @@ class FaselHDX : MainAPI() {
     /**
      * Page as a Jsoup document: plain request when Cloudflare allows it,
      * otherwise the HTML that the hidden WebView finished rendering.
+     * Player pages carry short-lived tokens, so they are read fresh.
      */
-    private suspend fun getDocument(url: String, referer: String? = null): Document? {
+    private suspend fun getDocument(
+        url: String,
+        referer: String? = null,
+        useCache: Boolean = true
+    ): Document? {
         // Once the hidden browser has solved the challenge, let it do the work.
         if (!SiteWeb.pageOpen) {
             plainDocument(url, referer)?.let { if (!isCloudflareChallenge(it)) return it }
         }
-        val html = webHtml(url, referer) ?: return null
+        val html = webHtml(url, referer, useCache = useCache) ?: return null
         return try {
             Jsoup.parse(html, url)
         } catch (_: Throwable) {
@@ -305,8 +316,11 @@ class FaselHDX : MainAPI() {
 
     // ──────────────────────────────────────────────────────────────────────────
     // Load Links
-    // The player (video_player?player_token=…) builds its jwplayer HLS playlist
-    // from obfuscated JS, so the master .m3u8 is caught in a WebView.
+    // The player page (video_player?player_token=…) has the master .m3u8 and
+    // one .m3u8 per quality in its HTML (button data-url attributes). It is
+    // read through the hidden WebView, and every URL is sent to the player
+    // with the headers the site's own player sends. The .m3u8 is caught in a
+    // WebView as a fallback when the HTML has no stream URL.
     // ──────────────────────────────────────────────────────────────────────────
     override suspend fun loadLinks(
         data: String,
@@ -314,7 +328,8 @@ class FaselHDX : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val doc = getDocument(data) ?: return false
+        // Fresh page: its player token and stream links are short-lived.
+        val doc = getDocument(data, useCache = false) ?: return false
 
         val playerUrls = LinkedHashSet<String>()
         doc.select("iframe[name=player_iframe], iframe[src*=video_player], iframe[data-src*=video_player]")
@@ -332,11 +347,87 @@ class FaselHDX : MainAPI() {
 
         var anyFound = false
         for (playerUrl in playerUrls) {
-            if (resolveWithWebView(playerUrl, data, callback)) anyFound = true
+            if (resolvePlayerPage(playerUrl, data, callback)) {
+                anyFound = true
+                break
+            }
+        }
+        if (!anyFound) {
+            for (playerUrl in playerUrls) {
+                if (resolveWithWebView(playerUrl, data, callback)) {
+                    anyFound = true
+                    break
+                }
+            }
         }
         return anyFound
     }
 
+    /** Headers the site's own player sends to the stream CDN. */
+    private fun streamHeaders(): Map<String, String> = mapOf(
+        "User-Agent" to cfUserAgent.ifBlank { USER_AGENT },
+        "Origin" to STREAM_ORIGIN,
+        "Accept" to "*/*",
+        "Accept-Language" to "ar,en-US;q=0.9,en;q=0.8"
+    )
+
+    private fun streamQuality(label: String, url: String): Int {
+        val l = label.lowercase()
+        Regex("""(\d{3,4})\s*p""").find(l)?.groupValues?.get(1)?.toIntOrNull()
+            ?.let { return it }
+        Regex("""(?:hd|sd)(\d{3,4})""", RegexOption.IGNORE_CASE)
+            .find(url)?.groupValues?.get(1)?.toIntOrNull()?.let { return it }
+        return Qualities.Unknown.value
+    }
+
+    /** Stream URL + quality label pairs found in the player page HTML. */
+    private fun parsePlayerStreams(html: String): List<Pair<String, String>> {
+        val out = LinkedHashMap<String, String>()
+        // Quality buttons: <button class="hd_btn" data-url="...m3u8">1080p</button>
+        Regex(
+            "data-url\\s*=\\s*[\"'](https?://[^\"']+\\.(?:m3u8|mp4)[^\"']*)[\"'][^>]*>([^<]*)<",
+            RegexOption.IGNORE_CASE
+        ).findAll(html).forEach { m ->
+            val url = m.groupValues[1].trim()
+            if (url.isNotEmpty()) out.putIfAbsent(url, clean(m.groupValues[2]).lowercase())
+        }
+        // Any other direct stream URL in the player setup script.
+        Regex("https?://[^\"'\\s<>\\\\]+\\.(?:m3u8|mp4)(?:\\?[^\"'\\s<>\\\\]*)?")
+            .findAll(html).forEach { m ->
+                val url = m.value.trim().trimEnd('\\', ',')
+                if (url.isNotEmpty()) out.putIfAbsent(url, "")
+            }
+        return out.entries.map { it.key to it.value }
+    }
+
+    /** Reads the player page and gives every stream URL to the player. */
+    private suspend fun resolvePlayerPage(
+        playerUrl: String,
+        referer: String,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        val html = webHtml(playerUrl, referer, useCache = false) ?: return false
+        val streams = parsePlayerStreams(html)
+        if (streams.isEmpty()) return false
+        streams.forEach { (url, label) ->
+            val isM3u8 = url.contains(".m3u8", ignoreCase = true)
+            callback.invoke(
+                newExtractorLink(
+                    name,
+                    if (label.isEmpty() || label == "auto") "$name Auto" else "$name $label",
+                    url,
+                    if (isM3u8) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
+                ) {
+                    this.referer = STREAM_REFERER
+                    this.headers = streamHeaders()
+                    this.quality = streamQuality(label, url)
+                }
+            )
+        }
+        return true
+    }
+
+    /** Fallback: catches the first .m3u8/.mp4 request the player page makes. */
     private suspend fun resolveWithWebView(
         playerUrl: String,
         referer: String,
@@ -369,23 +460,22 @@ class FaselHDX : MainAPI() {
                 )
             ).first?.url?.toString()
 
-            when {
-                videoUrl.isNullOrBlank() -> false
-                videoUrl.contains(".m3u8", ignoreCase = true) -> {
-                    M3u8Helper.generateM3u8(name, videoUrl, referer = mainUrl).forEach(callback)
-                    true
+            val isM3u8 = videoUrl?.contains(".m3u8", ignoreCase = true) == true
+            val isMp4 = videoUrl?.contains(".mp4", ignoreCase = true) == true
+            if (videoUrl.isNullOrBlank() || (!isM3u8 && !isMp4)) return false
+            callback.invoke(
+                newExtractorLink(
+                    name,
+                    if (isM3u8) "$name Auto" else "$name MP4",
+                    videoUrl,
+                    if (isM3u8) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
+                ) {
+                    this.referer = STREAM_REFERER
+                    this.headers = streamHeaders()
+                    this.quality = streamQuality("", videoUrl)
                 }
-                videoUrl.contains(".mp4", ignoreCase = true) -> {
-                    callback.invoke(
-                        newExtractorLink(name, "$name MP4", videoUrl, ExtractorLinkType.VIDEO) {
-                            this.referer = mainUrl
-                            this.quality = Qualities.Unknown.value
-                        }
-                    )
-                    true
-                }
-                else -> false
-            }
+            )
+            true
         } catch (_: Exception) {
             false
         }
