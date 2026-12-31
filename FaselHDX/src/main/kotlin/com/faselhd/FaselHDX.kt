@@ -159,7 +159,10 @@ class FaselHDX : MainAPI() {
      * otherwise the HTML that the hidden WebView finished rendering.
      */
     private suspend fun getDocument(url: String, referer: String? = null): Document? {
-        plainDocument(url, referer)?.let { if (!isCloudflareChallenge(it)) return it }
+        // Once the hidden browser has solved the challenge, let it do the work.
+        if (!SiteWeb.pageOpen) {
+            plainDocument(url, referer)?.let { if (!isCloudflareChallenge(it)) return it }
+        }
         val html = webHtml(url, referer) ?: return null
         return try {
             Jsoup.parse(html, url)
@@ -409,6 +412,9 @@ internal object SiteWeb {
     /** True once one faselhd.cc page is open, so later pages can be fetched in it. */
     @Volatile private var anchorReady = false
 
+    /** True when a real page is open in the hidden browser. */
+    val pageOpen: Boolean get() = anchorReady
+
     /**
      * Null until the first in-page XHR is tested. False when the WebView cannot
      * run the XHR (then later pages load as normal pages, like v37).
@@ -417,22 +423,10 @@ internal object SiteWeb {
 
     private const val ANCHOR_URL = "https://www.faselhd.cc/"
 
-    // Only the page structure matters, so heavy resources are not downloaded.
-    private val BLOCKED_RESOURCES = listOf(
-        ".jpg", ".jpeg", ".png", ".webp", ".gif", ".svg", ".ico",
-        ".woff", ".woff2", ".ttf", ".css",
-        ".mp4", ".webm", ".m3u8", ".ts"
-    )
-
+    // Titles that only a Cloudflare challenge page has.
     private val CHALLENGE_TITLES = listOf(
         "just a moment", "attention required", "checking your browser",
-        "please wait", "ddos protection"
-    )
-
-    // Class names that exist on real faselhd.cc pages and never on a challenge page.
-    private val PAGE_MARKERS = listOf(
-        "postDiv", "blockMovie", "singleInfo", "singleDesc",
-        "singleList", "epAll", "tabs-ul"
+        "ddos protection"
     )
 
     /**
@@ -484,7 +478,26 @@ internal object SiteWeb {
             xhrWorks = false
         }
 
-        return navigateAndRead(webView, url, referer, timeoutMs)?.also { anchorReady = true }
+        val html = navigateAndRead(webView, url, referer, timeoutMs)
+        if (html != null) {
+            anchorReady = true
+            return html
+        }
+        // The page did not finish (stuck challenge or slow load): drop the
+        // WebView so the next request starts with a clean browser.
+        reset(webView)
+        return null
+    }
+
+    /** Throws away the WebView; must run on the main thread. */
+    private fun reset(webView: WebView) {
+        anchorReady = false
+        if (view === webView) view = null
+        try {
+            webView.stopLoading()
+            webView.destroy()
+        } catch (_: Throwable) {
+        }
     }
 
     private suspend fun openAnchor(webView: WebView): String? =
@@ -564,21 +577,6 @@ internal object SiteWeb {
                 // Only a main frame error means the page itself failed.
                 if (request.isForMainFrame && !firstPageDone.get()) failed.complete(Unit)
             }
-
-            override fun shouldInterceptRequest(
-                v: WebView,
-                request: WebResourceRequest
-            ): android.webkit.WebResourceResponse? {
-                val target = request.url?.toString()?.lowercase() ?: return null
-                // Cloudflare's own scripts must always load.
-                if (target.contains("/cdn-cgi/")) return null
-                if (BLOCKED_RESOURCES.any { target.contains(it) }) {
-                    return android.webkit.WebResourceResponse(
-                        "text/plain", "utf-8", java.io.ByteArrayInputStream(ByteArray(0))
-                    )
-                }
-                return null
-            }
         }
 
         val extra = HashMap<String, String>()
@@ -623,14 +621,6 @@ internal object SiteWeb {
             mediaPlaybackRequiresUserGesture = false
             cacheMode = WebSettings.LOAD_DEFAULT
             mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-            // The desktop page keeps the same cards and is the one Cloudflare expects.
-            useWideViewPort = true
-            loadWithOverviewMode = true
-            try {
-                @Suppress("DEPRECATION", "UNUSED_EXPRESSION")
-                this.blockNetworkImage = true
-            } catch (_: Throwable) {
-            }
         }
         try {
             CookieManager.getInstance().setAcceptCookie(true)
@@ -676,18 +666,26 @@ internal object SiteWeb {
     }
 
     /**
-     * True only for a real faselhd.cc page.
+     * True for a finished faselhd.cc page, false while the Cloudflare
+     * challenge or an empty page is up.
      *
-     * Cloudflare adds its challenge script to normal pages on some devices, so
-     * a check on "challenge-platform" rejects good pages on Android TV. The
-     * check is made on the page content instead: a real page has the site's
-     * cards, a challenge page has none of them.
+     * Only the title and the challenge form are checked: normal pages can
+     * carry Cloudflare's own script, and some pages (the player) have none of
+     * the site's card classes, so neither can be used to reject a page.
      */
     private fun looksLikePage(html: String?): Boolean {
         if (html == null || html.length < 800) return false
         if (!html.contains("<body", ignoreCase = true)) return false
+        val title = Regex("(?is)<title[^>]*>(.*?)</title>")
+            .find(html)?.groupValues?.get(1).orEmpty().lowercase()
+        if (CHALLENGE_TITLES.any { title.contains(it) }) return false
         val lower = html.lowercase()
-        if (CHALLENGE_TITLES.any { lower.contains(it) }) return false
-        return PAGE_MARKERS.any { html.contains(it) }
+        // Markup that only the Cloudflare challenge page has.
+        if (lower.contains("id=\"challenge-form") ||
+            lower.contains("id=\"challenge-stage") ||
+            lower.contains("id=\"challenge-body") ||
+            lower.contains("id=\"cf-chl-widget")
+        ) return false
+        return true
     }
 }
