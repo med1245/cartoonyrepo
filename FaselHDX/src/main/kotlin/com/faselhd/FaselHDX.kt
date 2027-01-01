@@ -141,7 +141,8 @@ class FaselHDX : MainAPI() {
         url: String,
         referer: String? = null,
         postBody: String? = null,
-        useCache: Boolean = true
+        useCache: Boolean = true,
+        navigate: Boolean = false
     ): String? {
         if (postBody == null && useCache) {
             val cached = htmlCache[url]
@@ -151,9 +152,14 @@ class FaselHDX : MainAPI() {
         }
         val context = FaselHDXPlugin.appContext ?: return null
         return try {
-            SiteWeb.load(context, url, referer, WEB_TIMEOUT_MS, postBody)?.also { html ->
+            val html = if (postBody == null && navigate) {
+                SiteWeb.loadPage(context, url, referer, WEB_TIMEOUT_MS)
+            } else {
+                SiteWeb.load(context, url, referer, WEB_TIMEOUT_MS, postBody)
+            }
+            html?.also { value ->
                 cfUserAgent = SiteWeb.userAgent.ifBlank { cfUserAgent }
-                if (postBody == null && useCache) htmlCache[url] = System.currentTimeMillis() to html
+                if (postBody == null && useCache) htmlCache[url] = System.currentTimeMillis() to value
             }
         } catch (_: Throwable) {
             null
@@ -400,16 +406,29 @@ class FaselHDX : MainAPI() {
         return out.entries.map { it.key to it.value }
     }
 
-    /** Reads the player page and gives every stream URL to the player. */
+    /**
+     * Reads the player page and gives the stream URLs to the player.
+     *
+     * The player page builds its quality buttons (auto / 1080p / 720p / 360p)
+     * with JavaScript, so the page must be opened as a page in the hidden
+     * WebView, not fetched as an XHR (an XHR reply has no button URLs).
+     * The "auto" button is the master playlist: it is the one link that stays
+     * valid and gives every quality, so it is used alone when it is present.
+     * The single-quality URLs stop working after the master is read.
+     */
     private suspend fun resolvePlayerPage(
         playerUrl: String,
         referer: String,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val html = webHtml(playerUrl, referer, useCache = false) ?: return false
+        val html = webHtml(playerUrl, referer, useCache = false, navigate = true) ?: return false
         val streams = parsePlayerStreams(html)
         if (streams.isEmpty()) return false
-        streams.forEach { (url, label) ->
+        val masters = streams.filter { (url, label) ->
+            label == "auto" || url.contains("master.m3u8", ignoreCase = true)
+        }
+        val chosen = masters.ifEmpty { streams }
+        chosen.forEach { (url, label) ->
             val isM3u8 = url.contains(".m3u8", ignoreCase = true)
             callback.invoke(
                 newExtractorLink(
@@ -556,9 +575,44 @@ internal object SiteWeb {
             return xhr(webView, url, postBody, referer, minOf(timeoutMs, XHR_TIMEOUT_MS))
         }
 
+        return loadOnMainInternal(webView, url, referer, timeoutMs, postBody, false)
+    }
+
+    /**
+     * Loads [url] as a page (no XHR) and returns its finished HTML. Used for
+     * the player page, whose stream buttons are built by JavaScript.
+     */
+    suspend fun loadPage(
+        context: Context,
+        url: String,
+        referer: String?,
+        timeoutMs: Long
+    ): String? = mutex.withLock {
+        try {
+            withContext(Dispatchers.Main) {
+                val webView = try {
+                    view ?: create(context).also { view = it }
+                } catch (_: Throwable) {
+                    return@withContext null
+                }
+                loadOnMainInternal(webView, url, referer, timeoutMs, null, true)
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private suspend fun loadOnMainInternal(
+        webView: WebView,
+        url: String,
+        referer: String?,
+        timeoutMs: Long,
+        postBody: String?,
+        forceNavigate: Boolean
+    ): String? {
         // Every later page comes out of the open page: no new page load, so a
         // slow TV box does not have to render ten pages for the home screen.
-        if (anchorReady && xhrWorks != false) {
+        if (!forceNavigate && postBody == null && anchorReady && xhrWorks != false) {
             val html = xhr(webView, url, null, referer, minOf(timeoutMs, XHR_TIMEOUT_MS))
             if (looksLikePage(html)) {
                 xhrWorks = true
@@ -568,7 +622,7 @@ internal object SiteWeb {
             xhrWorks = false
         }
 
-        val html = navigateAndRead(webView, url, referer, timeoutMs)
+        val html = navigateAndRead(webView, url, referer, timeoutMs, forceNavigate)
         if (html != null) {
             anchorReady = true
             return html
@@ -650,12 +704,21 @@ internal object SiteWeb {
         return a.trimEnd('/').equals(b.trimEnd('/'), ignoreCase = true)
     }
 
-    /** Loads [url] as a page and returns the finished HTML. */
+    // A stream button that the player page made: <button class="hd_btn" data-url="https://...m3u8">
+    private val STREAM_BUTTON_RE =
+        Regex("""data-url\s*=\s*["']https?://[^"']+\.(?:m3u8|mp4)""", RegexOption.IGNORE_CASE)
+
+    /**
+     * Loads [url] as a page and returns the finished HTML.
+     * With [needStreamButtons] the HTML is only accepted once the player's
+     * stream buttons exist, because its script builds them after the load.
+     */
     private suspend fun navigateAndRead(
         webView: WebView,
         url: String,
         referer: String?,
-        timeoutMs: Long
+        timeoutMs: Long,
+        needStreamButtons: Boolean = false
     ): String? {
 
         val failed = CompletableDeferred<Unit>()
@@ -712,7 +775,9 @@ internal object SiteWeb {
                         oldUrl == null || !sameUrl(current, oldUrl)
                 if (movedOn) {
                     val html = readHtml(webView)
-                    if (looksLikePage(html)) {
+                    if (html != null && looksLikePage(html) &&
+                        (!needStreamButtons || STREAM_BUTTON_RE.containsMatchIn(html))
+                    ) {
                         userAgent = try {
                             webView.settings.userAgentString.orEmpty()
                         } catch (_: Throwable) {
